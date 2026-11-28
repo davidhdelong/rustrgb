@@ -38,6 +38,7 @@ use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
 mod animation;
+mod http_origin;
 mod hue;
 mod light;
 mod ota_metadata;
@@ -102,10 +103,14 @@ async fn main(spawner: Spawner) -> ! {
     let pending = match settings.begin_wifi_trial(|fallback| store.save(fallback)) {
         Ok(pending) => pending,
         Err(error) => {
-            wifi_status = if error == SaveError::Unverified {
-                "Could not verify the saved Wi-Fi trial. Using existing settings for this session."
-            } else {
-                "Could not save the Wi-Fi trial. Using existing network settings."
+            wifi_status = match error {
+                SaveError::Unverified => {
+                    "Could not verify the saved Wi-Fi trial. Using existing settings for this session."
+                }
+                SaveError::ReloadRequired => "Newer settings are on flash. Restart to reload them.",
+                SaveError::Failed => {
+                    "Could not save the Wi-Fi trial. Using existing network settings."
+                }
             };
             println!("{wifi_status}");
             None
@@ -174,6 +179,9 @@ async fn main(spawner: Spawner) -> ! {
                 Err(SaveError::Failed) => {
                     Some("Could not save the new network. Using the previous network.")
                 }
+                Err(SaveError::ReloadRequired) => {
+                    Some("Newer settings are on flash. Restart to reload them.")
+                }
                 Err(SaveError::Unverified) => {
                     wifi_status =
                         "Connected to the new network. Could not verify that it was saved.";
@@ -214,14 +222,6 @@ async fn main(spawner: Spawner) -> ! {
     if setup {
         spawner.spawn(dhcp_task(stack).unwrap());
         println!("Wi-Fi setup: join {ap_ssid} with password 12345678 and visit http://{AP_IP}/");
-    } else {
-        spawner.spawn(
-            ssdp_task(
-                stack,
-                Bridge::new(efuse::base_mac_address().as_bytes().try_into().unwrap()),
-            )
-            .unwrap(),
-        );
     }
     let mut pressed = None;
     let clear_wifi = RefCell::new(false);
@@ -230,10 +230,23 @@ async fn main(spawner: Spawner) -> ! {
             if setup {
                 core::future::pending::<()>().await;
             } else {
+                let mut discovery_started = false;
                 loop {
                     join_station(&mut wifi, stack).await;
                     if let Some(ip) = stack.config_v4() {
                         println!("{NAME} ready at http://{}/", ip.address.address());
+                    }
+                    if !discovery_started {
+                        spawner.spawn(
+                            ssdp_task(
+                                stack,
+                                Bridge::new(
+                                    efuse::base_mac_address().as_bytes().try_into().unwrap(),
+                                ),
+                            )
+                            .unwrap(),
+                        );
+                        discovery_started = true;
                     }
                     stack.wait_link_down().await;
                 }
@@ -401,7 +414,6 @@ async fn dhcp_task(stack: Stack<'static>) {
 
 #[embassy_executor::task]
 async fn ssdp_task(stack: Stack<'static>, bridge: Bridge) {
-    stack.wait_config_up().await;
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 3], [PacketMetadata::EMPTY; 3]);
     let (mut rx, mut tx) = ([0; 2048], [0; 2048]);
     let mut udp = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);

@@ -22,6 +22,7 @@ const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 pub enum SaveError {
     Failed,
     Unverified,
+    ReloadRequired,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -91,24 +92,33 @@ impl Settings {
         let mut connected = self.clone();
         connected.wifi = Some(candidate);
         let result = save(&connected);
-        if result != Err(SaveError::Failed) {
+        if matches!(result, Ok(()) | Err(SaveError::Unverified)) {
             *self = connected;
         }
         result
     }
 }
 
+const SECTORS: [u32; 2] = [SETTINGS_START, SETTINGS_START + SECTOR];
+
 pub struct SettingsStore<F> {
     pub flash: F,
     sequence: u32,
+    reads_incomplete: bool,
 }
 
 impl<F: NorFlash> SettingsStore<F> {
     pub fn open(flash: F) -> (Self, Settings) {
-        let mut store = Self { flash, sequence: 0 };
-        let saved = [SETTINGS_START, SETTINGS_START + SECTOR]
+        let mut store = Self {
+            flash,
+            sequence: 0,
+            reads_incomplete: false,
+        };
+        let copies = SECTORS.map(|offset| store.read(offset));
+        store.reads_incomplete = copies.iter().any(Result::is_err);
+        let saved = copies
             .into_iter()
-            .filter_map(|offset| store.read(offset))
+            .filter_map(|record| record.ok().flatten())
             .max_by_key(|(sequence, _)| *sequence);
         if let Some((sequence, mut settings)) = saved {
             store.sequence = sequence;
@@ -134,8 +144,12 @@ impl<F: NorFlash> SettingsStore<F> {
         Err(SaveError::Failed)
     }
 
-    fn read(&mut self, offset: u32) -> Option<(u32, Settings)> {
-        let data = self.read_sector(offset).ok()?;
+    fn read(&mut self, offset: u32) -> Result<Option<(u32, Settings)>, SaveError> {
+        let data = self.read_sector(offset)?;
+        Ok(Self::decode_record(&data))
+    }
+
+    fn decode_record(data: &[u8; RECORD]) -> Option<(u32, Settings)> {
         if data.get(..4)? != MAGIC {
             return None;
         }
@@ -153,6 +167,18 @@ impl<F: NorFlash> SettingsStore<F> {
     }
 
     pub fn save(&mut self, settings: &Settings) -> Result<(), SaveError> {
+        if self.reads_incomplete {
+            // A copy that could not be read at boot may hold settings newer than the ones in RAM.
+            for offset in SECTORS {
+                if self
+                    .read(offset)?
+                    .is_some_and(|(seq, _)| seq > self.sequence)
+                {
+                    return Err(SaveError::ReloadRequired);
+                }
+            }
+            self.reads_incomplete = false;
+        }
         let payload = serde_json::to_vec(settings).map_err(|_| SaveError::Failed)?;
         if payload.len() > RECORD - 16 {
             return Err(SaveError::Failed);
@@ -281,6 +307,50 @@ mod tests {
             ssid: ssid.into(),
             password: "test-password".into(),
         }
+    }
+
+    #[test]
+    fn a_save_cannot_erase_a_valid_newer_record_that_was_unreadable_at_boot() {
+        let (mut store, mut settings) = SettingsStore::open(Flash::new());
+        settings.alexa_name = "Old".into();
+        store.save(&settings).unwrap();
+        settings.alexa_name = "New".into();
+        store.save(&settings).unwrap();
+
+        store.flash.read_failures = 3;
+        let (mut store, mut stale) = SettingsStore::open(store.flash);
+        assert_eq!(stale.alexa_name, "Old");
+        stale.led_count = 42;
+        assert_eq!(store.save(&stale), Err(SaveError::ReloadRequired));
+        assert_eq!(store.save(&stale), Err(SaveError::ReloadRequired));
+
+        let (mut store, mut latest) = SettingsStore::open(store.flash);
+        assert_eq!(latest.alexa_name, "New");
+        latest.led_count = 42;
+        store.save(&latest).unwrap();
+        let (_, saved) = SettingsStore::open(store.flash);
+        assert_eq!(saved.alexa_name, "New");
+        assert_eq!(saved.led_count, 42);
+    }
+
+    #[test]
+    fn a_save_waits_for_unreadable_flash_and_proceeds_after_rechecking_an_empty_sector() {
+        let (mut store, settings) = SettingsStore::open(Flash::new());
+        store.save(&settings).unwrap();
+
+        store.flash.read_failures = 6;
+        let (mut store, mut settings) = SettingsStore::open(store.flash);
+        settings.led_count = 42;
+        assert_eq!(store.save(&settings), Err(SaveError::ReloadRequired));
+
+        store.flash.read_failures = 3;
+        let (mut store, mut settings) = SettingsStore::open(store.flash);
+        store.flash.read_failures = 3;
+        settings.led_count = 42;
+        assert_eq!(store.save(&settings), Err(SaveError::Failed));
+        store.save(&settings).unwrap();
+        let (_, saved) = SettingsStore::open(store.flash);
+        assert_eq!(saved.led_count, 42);
     }
 
     #[test]

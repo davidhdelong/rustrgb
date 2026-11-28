@@ -119,7 +119,7 @@ impl Bridge {
         };
         json!({
             "state": {
-                "on": light.on, "bri": light.brightness.saturating_sub(1),
+                "on": light.effective_on(), "bri": light.brightness.saturating_sub(1),
                 "hue": hue, "sat": sat, "effect": "none", "xy": xy, "ct": ct,
                 "alert": "none", "colormode": mode, "mode": "homeautomation", "reachable": true
             },
@@ -157,10 +157,13 @@ fn error(code: u8, path: &str, message: &str) -> Value {
 fn apply(body: &Map<String, Value>, mut light: Light) -> Result<Light, &'static str> {
     if let Some(brightness) = body.get("bri") {
         light.brightness = byte(brightness).ok_or("invalid bri")?.saturating_add(1);
-        light.on = true;
     }
-    if let Some(on) = body.get("on") {
-        light.on = on.as_bool().ok_or("invalid on")?;
+    let on = match body.get("on") {
+        Some(on) => Some(on.as_bool().ok_or("invalid on")?),
+        None => body.contains_key("bri").then_some(true),
+    };
+    if let Some(on) = on {
+        light.set_hue_power(on);
     }
     if let Some(xy) = body.get("xy") {
         let coords = xy
@@ -303,6 +306,29 @@ fn temperature_rgbw(ct: u16) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hue_can_turn_on_the_only_segment_after_wled_disabled_it() {
+        let bridge = Bridge::new([2, 0, 0, 0, 0, 1]);
+        let path = "/api/client/lights/128";
+        let state = "/api/client/lights/128/state";
+        let mut light = Light::default();
+        let turn_off_segment = json!({"on": true, "seg": {"on": false}});
+        light.update_wled(&turn_off_segment).unwrap();
+        assert_eq!(bridge.get_named(path, light, NAME)["state"]["on"], false);
+
+        let reply = bridge.update(state, &json!({"on": true}), &mut light);
+        assert_eq!(reply[0]["success"]["/lights/128/state/on"], true);
+        assert!(light.effective_on());
+        assert_ne!(light.wire_pixel().0, [0; 4]);
+
+        light.update_wled(&turn_off_segment).unwrap();
+        bridge.update(state, &json!({"bri": 120, "on": false}), &mut light);
+        assert!(!light.effective_on());
+        assert_eq!(light.wled()["seg"][0]["on"], false);
+        bridge.update(state, &json!({"bri": 120}), &mut light);
+        assert!(light.effective_on());
+    }
 
     #[test]
     fn derives_alexa_ids_from_a_device_mac() {

@@ -4,6 +4,8 @@ extern crate alloc;
 
 #[path = "../../rust-native/src/animation.rs"]
 mod animation;
+#[path = "../../rust-native/src/http_origin.rs"]
+mod http_origin;
 #[path = "../../rust-native/src/hue.rs"]
 pub mod hue;
 #[path = "../../rust-native/src/light.rs"]

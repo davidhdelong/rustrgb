@@ -19,6 +19,8 @@ python3 -m esptool --chip esp32 --port /dev/ttyUSB0 write_flash 0x0 firmware/wle
 
 Join the controller's `WLED-Solid-…` Wi-Fi with password `12345678` and open `http://192.168.4.1/`. Enter the 2.4 GHz home Wi-Fi name and password. The controller restarts, tries the network, and prints its assigned IP on the USB serial console at 115200 baud. A normal reset keeps the saved settings. To start the setup portal again, hold BOOT for at least six seconds while the controller is running and release it. That clears Wi-Fi and preserves the Alexa name and update key.
 
+On a LAN that already resolves a name for the controller, the web forms also work through a single-label hostname or a local alias ending in `.local`, `.lan`, `.home.arpa`, or `.test`.
+
 ## Update over Wi-Fi
 
 The USB serial console prints a per-controller firmware update key at startup. Save the key somewhere private so subsequent uploads only need Wi-Fi. Open Settings on the controller, enter the key, choose `firmware/wled-solid-native-ota.bin`, and upload it. The bootloader keeps the previous application slot available if the new app cannot start. Uploads use the local HTTP interface and are intended for a trusted network.

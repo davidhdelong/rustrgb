@@ -18,7 +18,7 @@ use httparse::{EMPTY_HEADER, Request};
 use serde_json::{Value, json};
 
 use crate::{
-    AP_IP, NAME,
+    AP_IP, NAME, http_origin,
     hue::Bridge,
     light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
     ota_metadata::Confirmation,
@@ -302,7 +302,7 @@ async fn exchange(
         let mut settings = shared.settings.borrow_mut();
         let mut store = shared.store.borrow_mut();
         let displayed_current_ma = shared.displayed_current_ma;
-        let origin_ok = header("Origin").is_none_or(|origin| origin == format!("http://{ip}"));
+        let origin_ok = http_origin::accepts_form(header("Origin"), header("Host"), ip);
         let content = header("Content-Type").unwrap_or_default();
         let form_request = content.starts_with("application/x-www-form-urlencoded") && origin_ok;
         match (method, path) {
@@ -347,16 +347,9 @@ async fn exchange(
                                 ),
                             )
                         }
-                        Err(SaveError::Failed) => {
-                            html(500, page("Could not save the new network.", setup))
+                        Err(error) => {
+                            save_error_reply(error, "Could not save the new network.", setup)
                         }
-                        Err(SaveError::Unverified) => html(
-                            500,
-                            page(
-                                "Could not verify the saved network. Submit the settings again before restarting.",
-                                setup,
-                            ),
-                        ),
                     }
                 }
             }
@@ -371,18 +364,21 @@ async fn exchange(
                 } else {
                     let mut changed = settings.clone();
                     changed.alexa_name = name.to_string();
-                    if store.save(&changed).is_ok() {
-                        **settings = changed;
-                        html(
-                            200,
-                            settings_page(
-                                &settings,
-                                ip,
-                                "Alexa name saved. Ask Alexa to discover devices if it still shows the old name.",
-                            ),
-                        )
-                    } else {
-                        html(500, page("Could not save the Alexa device name.", false))
+                    match store.save(&changed) {
+                        Ok(()) => {
+                            **settings = changed;
+                            html(
+                                200,
+                                settings_page(
+                                    &settings,
+                                    ip,
+                                    "Alexa name saved. Ask Alexa to discover devices if it still shows the old name.",
+                                ),
+                            )
+                        }
+                        Err(error) => {
+                            save_error_reply(error, "Could not save the Alexa device name.", false)
+                        }
                     }
                 }
             }
@@ -394,12 +390,20 @@ async fn exchange(
                 if let Some(count) = count {
                     let mut changed = settings.clone();
                     changed.led_count = count;
-                    if count == settings.led_count || store.save(&changed).is_ok() {
-                        **settings = changed;
-                        light.borrow_mut().set_led_count(count);
-                        html(200, settings_page(&settings, ip, "LED count saved."))
+                    let saved = if count == settings.led_count {
+                        Ok(())
                     } else {
-                        html(500, page("Could not save the LED count.", false))
+                        store.save(&changed)
+                    };
+                    match saved {
+                        Ok(()) => {
+                            **settings = changed;
+                            light.borrow_mut().set_led_count(count);
+                            html(200, settings_page(&settings, ip, "LED count saved."))
+                        }
+                        Err(error) => {
+                            save_error_reply(error, "Could not save the LED count.", false)
+                        }
                     }
                 } else {
                     html(
@@ -420,12 +424,20 @@ async fn exchange(
                 if let Some(limit) = limit {
                     let mut changed = settings.clone();
                     changed.current_limit_ma = limit;
-                    if limit == settings.current_limit_ma || store.save(&changed).is_ok() {
-                        **settings = changed;
-                        light.borrow_mut().set_current_limit_ma(limit);
-                        html(200, settings_page(&settings, ip, "Current limit saved."))
+                    let saved = if limit == settings.current_limit_ma {
+                        Ok(())
                     } else {
-                        html(500, page("Could not save the current limit.", false))
+                        store.save(&changed)
+                    };
+                    match saved {
+                        Ok(()) => {
+                            **settings = changed;
+                            light.borrow_mut().set_current_limit_ma(limit);
+                            html(200, settings_page(&settings, ip, "Current limit saved."))
+                        }
+                        Err(error) => {
+                            save_error_reply(error, "Could not save the current limit.", false)
+                        }
                     }
                 } else {
                     html(
@@ -534,6 +546,26 @@ async fn exchange(
     send(socket, response).await
 }
 
+fn save_error_reply(error: SaveError, failed_message: &str, setup: bool) -> Reply {
+    match error {
+        SaveError::Failed => html(500, page(failed_message, setup)),
+        SaveError::Unverified => html(
+            500,
+            page(
+                "Could not verify the save. Submit the settings again before restarting.",
+                setup,
+            ),
+        ),
+        SaveError::ReloadRequired => html(
+            409,
+            page(
+                "Newer settings are on flash. Restart the controller before saving.",
+                setup,
+            ),
+        ),
+    }
+}
+
 fn restarting() -> Reply {
     json_reply(503, json!({"error":"Controller is restarting"}))
 }
@@ -543,6 +575,7 @@ async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Content Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",

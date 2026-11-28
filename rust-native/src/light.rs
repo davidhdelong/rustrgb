@@ -76,9 +76,21 @@ impl Light {
         self.led_count = count;
     }
 
+    pub(crate) fn effective_on(self) -> bool {
+        self.on && self.segment_on
+    }
+
+    pub(crate) fn set_hue_power(&mut self, on: bool) {
+        self.on = on;
+        if on {
+            self.segment_on = true;
+        }
+    }
+
     #[cfg(any(target_os = "none", test))]
     pub(crate) fn visible_color_and_brightness(self) -> Option<([u8; 4], u32)> {
-        (self.on && self.segment_on).then_some((self.color, self.effective_brightness()))
+        self.effective_on()
+            .then_some((self.color, self.effective_brightness()))
     }
 
     fn effective_brightness(self) -> u32 {
@@ -228,7 +240,7 @@ impl Light {
 
     pub fn wire_pixel(self) -> ([u8; 4], u32) {
         let standby_ma = self.standby_ma();
-        if !self.on || !self.segment_on {
+        if !self.effective_on() {
             return ([0; 4], standby_ma);
         }
 
