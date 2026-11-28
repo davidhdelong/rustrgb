@@ -1,19 +1,27 @@
 use alloc::string::{String, ToString};
 
+#[cfg(target_os = "none")]
 use crc::{CRC_32_ISO_HDLC, Crc};
+#[cfg(target_os = "none")]
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
+#[cfg(target_os = "none")]
 use esp_storage::FlashStorage;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    NAME, PIXELS,
-    light::{MAX_CURRENT_LIMIT_MA, MAX_PIXELS, default_current_limit_ma},
-};
+use crate::light::default_current_limit_ma;
+#[cfg(target_os = "none")]
+use crate::light::{MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
+use crate::{NAME, PIXELS};
 
+#[cfg(target_os = "none")]
 const SETTINGS_START: u32 = 0x392000;
+#[cfg(target_os = "none")]
 const SECTOR: u32 = 4096;
+#[cfg(target_os = "none")]
 const RECORD: usize = 1024;
+#[cfg(target_os = "none")]
 const MAGIC: &[u8; 4] = b"WLS2";
+#[cfg(target_os = "none")]
 const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -62,11 +70,39 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub fn begin_wifi_trial(
+        &mut self,
+        save: impl FnOnce(&Self) -> Result<(), ()>,
+    ) -> Result<Option<Credentials>, ()> {
+        let pending = self.pending.take();
+        if pending.is_some() {
+            // Persist the fallback before attempting a network that may fail or lose power.
+            save(self)?;
+        }
+        Ok(pending)
+    }
+
+    pub fn commit_wifi_trial(
+        &mut self,
+        candidate: Credentials,
+        save: impl FnOnce(&Self) -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        let mut connected = self.clone();
+        connected.wifi = Some(candidate);
+        save(&connected)?;
+        *self = connected;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "none")]
 pub struct Store {
     pub flash: FlashStorage<'static>,
     sequence: u32,
 }
 
+#[cfg(target_os = "none")]
 impl Store {
     pub fn open(flash: FlashStorage<'static>) -> (Self, Settings) {
         let mut store = Self { flash, sequence: 0 };
@@ -132,5 +168,65 @@ impl Store {
         }
         self.sequence = sequence;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credentials(ssid: &str) -> Credentials {
+        Credentials {
+            ssid: ssid.into(),
+            password: "test-password".into(),
+        }
+    }
+
+    #[test]
+    fn failed_trial_preparation_keeps_the_saved_network_or_setup_mode() {
+        for saved in [None, Some(credentials("saved"))] {
+            let mut settings = Settings {
+                wifi: saved,
+                pending: Some(credentials("trial")),
+                ..Settings::default()
+            };
+            let previous = settings.wifi.as_ref().map(|wifi| wifi.ssid.clone());
+            let result = settings.begin_wifi_trial(|fallback| {
+                assert!(fallback.pending.is_none());
+                Err(())
+            });
+            assert!(result.is_err());
+            assert!(settings.pending.is_none());
+            assert_eq!(
+                settings.wifi.as_ref().map(|wifi| wifi.ssid.clone()),
+                previous
+            );
+        }
+    }
+
+    #[test]
+    fn trial_replaces_the_saved_network_only_after_a_successful_save() {
+        let mut settings = Settings {
+            wifi: Some(credentials("saved")),
+            pending: Some(credentials("trial")),
+            ..Settings::default()
+        };
+        let candidate = settings
+            .begin_wifi_trial(|fallback| {
+                assert!(fallback.pending.is_none());
+                assert_eq!(fallback.wifi.as_ref().unwrap().ssid, "saved");
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(candidate.valid());
+        assert!(
+            settings
+                .commit_wifi_trial(candidate.clone(), |_| Err(()))
+                .is_err()
+        );
+        assert_eq!(settings.wifi.as_ref().unwrap().ssid, "saved");
+        settings.commit_wifi_trial(candidate, |_| Ok(())).unwrap();
+        assert_eq!(settings.wifi.as_ref().unwrap().ssid, "trial");
     }
 }

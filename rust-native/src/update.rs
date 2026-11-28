@@ -1,108 +1,40 @@
 use alloc::format;
 
-use crc::{CRC_32_ISO_HDLC, Crc};
-use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
+use core::cell::RefCell;
+
+use embedded_storage::nor_flash::NorFlash;
 use esp_bootloader_esp_idf::partitions::{PARTITION_TABLE_MAX_LEN, read_partition_table};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    settings::{Settings, Store},
+    ota_metadata::{self, Confirmation, NEW, Record, VALID},
+    settings::Store,
     web::Body,
 };
 
 const HEADER: usize = 288;
 const SLOT_SIZE: usize = 0x1c0000;
 const SLOT_START: [u32; 2] = [0x10000, 0x1d0000];
-const META: [u32; 2] = [0x390000, 0x391000];
-const NEW: u32 = 0;
-const PENDING: u32 = 1;
-const VALID: u32 = 2;
-const CRC: Crc<u32> = Crc::<u32>::new(&crc::Algorithm {
-    init: 0,
-    ..CRC_32_ISO_HDLC
-});
 const APPLICATION_ERROR: &str = "Select a WLED Solid Rust OTA image.";
 
-#[derive(Clone, Copy)]
-struct Record {
-    seq: u32,
-    state: u32,
-    index: usize,
-}
-
-impl Record {
-    fn slot(self) -> usize {
-        ((self.seq - 1) % 2) as usize
-    }
-}
-
-fn read_record(store: &mut Store, index: usize) -> Option<Record> {
-    let mut data = [0; 32];
-    store.flash.read(META[index], &mut data).ok()?;
-    let seq = u32::from_le_bytes(data[..4].try_into().ok()?);
-    let state = u32::from_le_bytes(data[24..28].try_into().ok()?);
-    let checksum = u32::from_le_bytes(data[28..].try_into().ok()?);
-    (seq != 0 && seq != u32::MAX && checksum == CRC.checksum(&data[..4])).then_some(Record {
-        seq,
-        state,
-        index,
-    })
-}
-
-fn write_record(store: &mut Store, record: Record) -> Result<(), ()> {
-    let address = META[record.index];
-    let mut bytes = [0xff; 32];
-    let seq = record.seq.to_le_bytes();
-    bytes[..4].copy_from_slice(&seq);
-    bytes[24..28].copy_from_slice(&record.state.to_le_bytes());
-    bytes[28..].copy_from_slice(&CRC.checksum(&seq).to_le_bytes());
-    store.flash.erase(address, address + 4096).map_err(|_| ())?;
-    store.flash.write(address, &bytes).map_err(|_| ())
-}
-
-fn running_slot(store: &mut Store) -> Option<usize> {
+fn running_slot(store: &mut Store) -> Result<usize, ()> {
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-    let table = read_partition_table(&mut store.flash, &mut buffer).ok()?;
-    let offset = table.booted_partition().ok()??.offset();
-    SLOT_START.iter().position(|address| *address == offset)
+    let table = read_partition_table(&mut store.flash, &mut buffer).map_err(|_| ())?;
+    let offset = table
+        .booted_partition()
+        .map_err(|_| ())?
+        .ok_or(())?
+        .offset();
+    SLOT_START
+        .iter()
+        .position(|address| *address == offset)
+        .ok_or(())
 }
 
-fn selected_record(records: [Option<Record>; 2], slot: usize) -> Option<Record> {
-    records
-        .into_iter()
-        .flatten()
-        .filter(|record| record.slot() == slot && record.state != 3 && record.state != 4)
-        .max_by_key(|record| record.seq)
-}
-
-pub fn awaiting_confirmation(store: &mut Store) -> bool {
-    let Some(slot) = running_slot(store) else {
-        return false;
-    };
-    let records = [read_record(store, 0), read_record(store, 1)];
-    selected_record(records, slot)
-        .is_some_and(|record| record.state == NEW || record.state == PENDING)
-}
-
-pub fn confirm(store: &mut Store) {
-    let Some(slot) = running_slot(store) else {
-        return;
-    };
-    let records = [read_record(store, 0), read_record(store, 1)];
-    let record = selected_record(records, slot).unwrap_or(Record {
-        seq: slot as u32 + 1,
-        state: NEW,
-        index: 0,
-    });
-    if record.state != VALID {
-        let _ = write_record(
-            store,
-            Record {
-                state: VALID,
-                ..record
-            },
-        );
-    }
+pub fn confirmation(store: &mut Store) -> Result<Confirmation, ()> {
+    let slot = running_slot(store)?;
+    let records = ota_metadata::read_records(&mut store.flash)?;
+    Ok(Confirmation::for_slot(records, slot))
 }
 
 fn key_matches(input: &str, expected: &str) -> bool {
@@ -116,8 +48,8 @@ fn key_matches(input: &str, expected: &str) -> bool {
 }
 
 pub async fn receive(
-    store: &mut Store,
-    settings: &Settings,
+    store: &RefCell<&mut Store>,
+    expected_key: &str,
     content_type: Option<&str>,
     key: Option<&str>,
     body: &mut Body<'_, '_>,
@@ -144,7 +76,7 @@ pub async fn receive(
             return Err(bad);
         }
         let key = body.line().await.map_err(|_| bad)?;
-        if !key_matches(&key, &settings.update_key) {
+        if !key_matches(&key, expected_key) {
             return Err("Incorrect firmware update key.");
         }
         if body.line().await.map_err(|_| bad)? != delimiter
@@ -154,7 +86,7 @@ pub async fn receive(
         }
         footer = Some(format!("\r\n{delimiter}--\r\n"));
     } else if content_type != Some("application/octet-stream")
-        || !key.is_some_and(|key| key_matches(key, &settings.update_key))
+        || !key.is_some_and(|key| key_matches(key, expected_key))
     {
         return Err("Incorrect firmware update key.");
     }
@@ -181,10 +113,16 @@ pub async fn receive(
     {
         return Err(APPLICATION_ERROR);
     }
-    let current = running_slot(store).ok_or("Could not identify the running firmware slot.")?;
+    let (current, records) = {
+        let mut store = store.borrow_mut();
+        let current = running_slot(&mut store)
+            .map_err(|_| "Could not identify the running firmware slot.")?;
+        let records = ota_metadata::read_records(&mut store.flash)
+            .map_err(|_| "Could not read firmware slot metadata.")?;
+        (current, records)
+    };
     let address = SLOT_START[1 - current];
-    let records = [read_record(store, 0), read_record(store, 1)];
-    let active = selected_record(records, current)
+    let active = ota_metadata::selected_record(records, current)
         .filter(|entry| entry.state == VALID)
         .ok_or("The current firmware slot has not been confirmed.")?;
     let mut seq = records
@@ -215,14 +153,17 @@ pub async fn receive(
                 .copy_from_slice(&chunk[hashed..count]);
         }
         let offset = address + written as u32;
-        store
-            .flash
-            .erase(offset, offset + 4096)
-            .map_err(|_| "Could not erase firmware sector.")?;
-        store
-            .flash
-            .write(offset, &chunk[..count])
-            .map_err(|_| "Could not write firmware to flash.")?;
+        {
+            let mut store = store.borrow_mut();
+            store
+                .flash
+                .erase(offset, offset + 4096)
+                .map_err(|_| "Could not erase firmware sector.")?;
+            store
+                .flash
+                .write(offset, &chunk[..count])
+                .map_err(|_| "Could not write firmware to flash.")?;
+        }
         written += count;
         count = (size - written).min(chunk.len());
         if count > 0 {
@@ -242,8 +183,8 @@ pub async fn receive(
             return Err(bad);
         }
     }
-    write_record(
-        store,
+    ota_metadata::write_record(
+        &mut store.borrow_mut().flash,
         Record {
             seq,
             state: NEW,

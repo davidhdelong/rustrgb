@@ -1,6 +1,1 @@
 /target/
-/.embuild/
-/sdkconfig
-/sdkconfig.old
-/firmware/
-/wled-stock-backup.bin

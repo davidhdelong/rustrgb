@@ -1,11 +1,17 @@
+#![cfg(test)]
+
 extern crate alloc;
 
-pub mod hue;
-pub mod light;
-
-#[cfg(test)]
 #[path = "../../rust-native/src/animation.rs"]
 mod animation;
+#[path = "../../rust-native/src/hue.rs"]
+pub mod hue;
+#[path = "../../rust-native/src/light.rs"]
+pub mod light;
+#[path = "../../rust-native/src/ota_metadata.rs"]
+mod ota_metadata;
+#[path = "../../rust-native/src/settings.rs"]
+mod settings;
 
-pub const NAME: &str = "WLED Solid";
-pub const PIXELS: usize = 270;
+const NAME: &str = "WLED Solid";
+const PIXELS: usize = 270;

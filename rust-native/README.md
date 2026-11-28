@@ -32,3 +32,5 @@ Install the ESP Rust toolchain, `xtensa-esp32-elf-gcc` and espflash 4.x. Supply 
 ```sh
 ./package.sh /path/to/rollback-enabled-esp32-bootloader.bin
 ```
+
+To preserve a custom display name or WLED JSON device ID when rebuilding an existing installation, set `RUSTRGB_NAME` or `RUSTRGB_DEVICE_ID` in the package command environment. Defaults are WLED Solid and the device MAC, respectively. Alexa discovery and light IDs are derived from the hardware MAC.

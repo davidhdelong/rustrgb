@@ -1,21 +1,11 @@
 [package]
-name = "wled-solid"
+name = "wled-solid-tests"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
-[dependencies]
-anyhow = "1"
-log = "0.4"
+[dev-dependencies]
+crc = "3.3"
+embedded-storage = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[target.'cfg(target_os = "espidf")'.dependencies]
-esp-idf-svc = "=0.52.1"
-
-[build-dependencies]
-embuild = { version = "0.33", features = ["espidf"] }
-
-[profile.release]
-opt-level = "s"
-lto = "thin"

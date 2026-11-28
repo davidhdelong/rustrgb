@@ -38,10 +38,9 @@ use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
 mod animation;
-#[path = "../../rust-solid/src/hue.rs"]
 mod hue;
-#[path = "../../rust-solid/src/light.rs"]
 mod light;
+mod ota_metadata;
 mod settings;
 mod update;
 mod web;
@@ -51,7 +50,10 @@ use hue::Bridge;
 use light::{Light, MAX_PIXELS};
 use settings::{Credentials, Store};
 
-pub const NAME: &str = "WLED Solid";
+pub const NAME: &str = match option_env!("RUSTRGB_NAME") {
+    Some(name) => name,
+    None => "WLED Solid",
+};
 pub const PIXELS: usize = 270;
 const AP_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 1);
 const BYTES_PER_PIXEL: usize = 16;
@@ -96,19 +98,29 @@ async fn main(spawner: Spawner) -> ! {
     let rng = Rng::new();
     let bridge = Bridge::new(efuse::base_mac_address().as_bytes().try_into().unwrap());
     let ap_ssid = format!("WLED-Solid-{}", &bridge.mac[6..]);
-    let pending = settings.pending.take();
-    // A power interruption during a new network trial boots the last saved network.
-    if pending.is_some() {
-        store.save(&settings).expect("clear pending Wi-Fi settings");
-    }
+    let mut wifi_status = "";
+    let pending = match settings.begin_wifi_trial(|fallback| store.save(fallback)) {
+        Ok(pending) => pending,
+        Err(()) => {
+            wifi_status = "Could not save the Wi-Fi trial. Using existing network settings.";
+            println!("{wifi_status}");
+            None
+        }
+    };
     let credentials = pending.as_ref().or(settings.wifi.as_ref());
     let setup = credentials.is_none();
     let config = credentials.map_or_else(|| access_point(&ap_ssid), station);
-    let (mut wifi, interfaces) = esp_radio::wifi::new(
+    let (mut wifi, interfaces) = match esp_radio::wifi::new(
         p.WIFI,
         ControllerConfig::default().with_initial_config(config),
-    )
-    .expect("initialize Wi-Fi");
+    ) {
+        Ok(radio) => radio,
+        Err(error) if pending.is_some() => {
+            println!("Could not initialize the trial Wi-Fi network: {error:?}");
+            esp_hal::system::software_reset();
+        }
+        Err(error) => panic!("initialize Wi-Fi: {error:?}"),
+    };
     if settings.update_key.is_empty() {
         settings.update_key = format!(
             "{:08x}{:08x}{:08x}{:08x}",
@@ -117,7 +129,9 @@ async fn main(spawner: Spawner) -> ! {
             rng.random(),
             rng.random()
         );
-        store.save(&settings).expect("save initial settings");
+        if store.save(&settings).is_err() {
+            println!("Could not save the firmware update key. It is valid until reboot.");
+        }
     }
     let _ = wifi.set_power_saving(PowerSaveMode::None);
     let network_config = if setup {
@@ -141,25 +155,41 @@ async fn main(spawner: Spawner) -> ! {
         (u64::from(rng.random()) << 32) | u64::from(rng.random()),
     );
     spawner.spawn(net_task(runner).unwrap());
-    let mut wifi_status = "";
     if let Some(candidate) = pending {
-        if with_timeout(Duration::from_secs(40), join_station(&mut wifi, stack))
+        let fallback = if with_timeout(Duration::from_secs(40), join_station(&mut wifi, stack))
             .await
-            .is_ok()
+            .is_err()
         {
-            settings.wifi = Some(candidate);
-            store
-                .save(&settings)
-                .expect("save connected Wi-Fi settings");
-            wifi_status = "Connected to the new network.";
+            Some("The new connection failed. Using the previous network.")
+        } else if settings
+            .commit_wifi_trial(candidate, |connected| store.save(connected))
+            .is_err()
+        {
+            Some("Could not save the new network. Using the previous network.")
         } else {
-            wifi_status = "The new connection failed. The previous network was restored.";
+            None
+        };
+        if let Some(message) = fallback {
+            wifi_status = message;
+            println!("{message}");
             if let Some(saved) = &settings.wifi {
-                wifi.set_config(&station(saved))
-                    .expect("restore Wi-Fi configuration");
+                if wifi.is_connected()
+                    && !matches!(
+                        with_timeout(Duration::from_secs(3), wifi.disconnect_async()).await,
+                        Ok(Ok(_))
+                    )
+                {
+                    esp_hal::system::software_reset();
+                }
+                if let Err(error) = wifi.set_config(&station(saved)) {
+                    println!("Could not restore Wi-Fi configuration: {error:?}");
+                    esp_hal::system::software_reset();
+                }
             } else {
                 esp_hal::system::software_reset();
             }
+        } else {
+            wifi_status = "Connected to the new network.";
         }
     }
     let mut initial_light = Light::default();

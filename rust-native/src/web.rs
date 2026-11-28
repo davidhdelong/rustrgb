@@ -21,7 +21,9 @@ use crate::{
     AP_IP, NAME,
     hue::Bridge,
     light::{Light, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
+    ota_metadata::Confirmation,
     settings::{Credentials, Settings, Store},
+    update,
 };
 
 type Reply = (u16, &'static str, String);
@@ -72,14 +74,14 @@ impl Body<'_, '_> {
     }
 }
 
-struct Device<'a> {
-    store: &'a mut Store,
-    settings: &'a mut Settings,
-    restarting: bool,
+// The listeners and supervisor run in one task. Keep these borrows scoped to synchronous work.
+struct Shared<'a> {
+    store: RefCell<&'a mut Store>,
+    settings: RefCell<&'a mut Settings>,
+    upload: Mutex<NoopRawMutex, ()>,
+    restart_at: Cell<Option<Instant>>,
     displayed_current_ma: &'a Cell<u32>,
 }
-
-type Shared<'a> = Mutex<NoopRawMutex, Device<'a>>;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
@@ -94,35 +96,58 @@ pub async fn serve(
     clear_wifi: &RefCell<bool>,
     displayed_current_ma: &Cell<u32>,
 ) -> ! {
-    let waiting = crate::update::awaiting_confirmation(store);
-    let shared = Shared::new(Device {
-        store,
-        settings,
-        restarting: false,
+    let shared = Shared {
+        store: RefCell::new(store),
+        settings: RefCell::new(settings),
+        upload: Mutex::new(()),
+        restart_at: Cell::new(None),
         displayed_current_ma,
-    });
-    let mut initialized = false;
+    };
+    let mut confirmation = None;
+    let mut next_confirmation = startup;
     join(
         async {
             loop {
-                if *clear_wifi.borrow() || !initialized && (setup || stack.is_config_up()) {
-                    let mut device = shared.lock().await;
-                    if *clear_wifi.borrow() && !device.restarting {
-                        let mut new = device.settings.clone();
-                        new.wifi = None;
-                        new.pending = None;
-                        if device.store.save(&new).is_ok() {
-                            esp_hal::system::software_reset();
-                        }
-                        *clear_wifi.borrow_mut() = false;
-                    }
-                    if !initialized && (setup || stack.is_config_up()) {
-                        crate::update::confirm(device.store);
-                        initialized = true;
-                    }
-                }
-                if !initialized && waiting && startup.elapsed() > Duration::from_secs(75) {
+                if shared
+                    .restart_at
+                    .get()
+                    .is_some_and(|at| Instant::now() >= at)
+                {
                     esp_hal::system::software_reset();
+                }
+                if *clear_wifi.borrow() && shared.restart_at.get().is_none() {
+                    let mut new = (**shared.settings.borrow()).clone();
+                    new.wifi = None;
+                    new.pending = None;
+                    if shared.store.borrow_mut().save(&new).is_ok() {
+                        esp_hal::system::software_reset();
+                    }
+                    esp_println::println!("Could not clear Wi-Fi settings");
+                    *clear_wifi.borrow_mut() = false;
+                }
+                if !matches!(confirmation, Some(Confirmation::Confirmed)) {
+                    if Instant::now() >= next_confirmation {
+                        next_confirmation = Instant::now() + Duration::from_secs(1);
+                        if confirmation.is_none() {
+                            confirmation =
+                                update::confirmation(&mut shared.store.borrow_mut()).ok();
+                        }
+                        if let Some(work) = confirmation {
+                            if (setup || stack.is_config_up())
+                                && work.commit(&mut shared.store.borrow_mut().flash).is_ok()
+                            {
+                                confirmation = Some(Confirmation::Confirmed);
+                            }
+                        }
+                    }
+                    if confirmation.is_none_or(|work| work.requires_rollback())
+                        && startup.elapsed() > Duration::from_secs(75)
+                    {
+                        esp_println::println!(
+                            "Could not confirm firmware before the boot deadline"
+                        );
+                        esp_hal::system::software_reset();
+                    }
                 }
                 Timer::after_millis(100).await;
             }
@@ -158,7 +183,7 @@ async fn listen(
         let ip = stack
             .config_v4()
             .map_or(Ipv4Addr::UNSPECIFIED, |c| c.address.address());
-        let restart = with_timeout(
+        let _ = with_timeout(
             Duration::from_secs(75),
             exchange(
                 &mut socket,
@@ -171,14 +196,9 @@ async fn listen(
                 wifi_status,
             ),
         )
-        .await
-        .is_ok_and(|result| result == Ok(true));
+        .await;
         socket.close();
         let _ = with_timeout(Duration::from_millis(700), socket.flush()).await;
-        if restart {
-            Timer::after_millis(625).await;
-            esp_hal::system::software_reset();
-        }
     }
 }
 
@@ -192,7 +212,7 @@ async fn exchange(
     setup: bool,
     startup: Instant,
     wifi_status: &str,
-) -> Result<bool, ()> {
+) -> Result<(), ()> {
     let mut head = [0; 2304];
     let mut size = 0;
     loop {
@@ -237,43 +257,51 @@ async fn exchange(
         buffered: &head[offset..size],
         remaining: length,
     };
-    let mut device = shared.lock().await;
-    let Device {
-        store,
-        settings,
-        restarting,
-        displayed_current_ma,
-    } = &mut *device;
     let mut restart = false;
-    let response = if *restarting && matches!(method, "POST" | "PUT") {
-        json_reply(503, json!({"error":"Controller is restarting"}))
+    let changes_state = matches!(method, "POST" | "PUT");
+    let response = if changes_state && shared.restart_at.get().is_some() {
+        restarting()
     } else if method == "POST" && path == "/update" && !setup {
-        let outcome = crate::update::receive(
-            store,
-            settings,
-            header("Content-Type"),
-            header("X-WLED-Update-Key"),
-            &mut body,
-        )
-        .await;
-        restart = outcome.is_ok();
-        match outcome {
-            Ok(()) => html(
-                200,
-                page("Firmware uploaded. The controller will restart.", false),
-            ),
-            Err(msg) => html(400, page(msg, false)),
+        match shared.upload.try_lock() {
+            Ok(_upload) => {
+                let key = shared.settings.borrow().update_key.clone();
+                match update::receive(
+                    &shared.store,
+                    &key,
+                    header("Content-Type"),
+                    header("X-WLED-Update-Key"),
+                    &mut body,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        restart = true;
+                        html(
+                            200,
+                            page("Firmware uploaded. The controller will restart.", false),
+                        )
+                    }
+                    Err(msg) => html(400, page(msg, false)),
+                }
+            }
+            Err(_) => json_reply(503, json!({"error":"Firmware upload in progress"})),
         }
-    } else if matches!(method, "POST" | "PUT") && length > 2048 {
+    } else if changes_state && length > 2048 {
         json_reply(413, json!({"error":"Request body is too large"}))
     } else {
         let mut bytes = [0; 2048];
-        let data = if method == "POST" || method == "PUT" {
+        let data = if changes_state {
             body.read_exact(&mut bytes[..length]).await?;
             &bytes[..length]
         } else {
             &[]
         };
+        if changes_state && shared.restart_at.get().is_some() {
+            return send(socket, restarting()).await;
+        }
+        let mut settings = shared.settings.borrow_mut();
+        let mut store = shared.store.borrow_mut();
+        let displayed_current_ma = shared.displayed_current_ma;
         let origin_ok = header("Origin").is_none_or(|origin| origin == format!("http://{ip}"));
         let content = header("Content-Type").unwrap_or_default();
         let form_request = content.starts_with("application/x-www-form-urlencoded") && origin_ok;
@@ -282,17 +310,18 @@ async fn exchange(
                 200,
                 page(
                     &format!(
-                        "<h2>Wi-Fi setup</h2><p>Enter your 2.4 GHz home Wi-Fi.</p>{}",
+                        "<h2>Wi-Fi setup</h2><p>Enter your 2.4 GHz home Wi-Fi.</p><p>{}</p>{}",
+                        escape(wifi_status),
                         wifi_form("Connect", "")
                     ),
                     true,
                 ),
             ),
-            ("GET", "/") => html(200, controls(*light.borrow(), startup.elapsed().as_secs())),
-            ("GET", "/settings") => html(
-                200,
-                settings_page(settings, ip, startup.elapsed().as_secs(), wifi_status),
-            ),
+            ("GET", "/") => html(200, controls(*light.borrow())),
+            ("GET", "/settings") => html(200, settings_page(&settings, ip, wifi_status)),
+            ("POST", "/wifi") if form_request && shared.upload.try_lock().is_err() => {
+                json_reply(503, json!({"error":"Firmware upload in progress"}))
+            }
             ("POST", "/wifi") if form_request => {
                 let fields = form(data);
                 let credentials = Credentials {
@@ -337,9 +366,8 @@ async fn exchange(
                         html(
                             200,
                             settings_page(
-                                settings,
+                                &settings,
                                 ip,
-                                startup.elapsed().as_secs(),
                                 "Alexa name saved. Ask Alexa to discover devices if it still shows the old name.",
                             ),
                         )
@@ -359,15 +387,7 @@ async fn exchange(
                     if count == settings.led_count || store.save(&changed).is_ok() {
                         **settings = changed;
                         light.borrow_mut().set_led_count(count);
-                        html(
-                            200,
-                            settings_page(
-                                settings,
-                                ip,
-                                startup.elapsed().as_secs(),
-                                "LED count saved.",
-                            ),
-                        )
+                        html(200, settings_page(&settings, ip, "LED count saved."))
                     } else {
                         html(500, page("Could not save the LED count.", false))
                     }
@@ -375,9 +395,8 @@ async fn exchange(
                     html(
                         400,
                         settings_page(
-                            settings,
+                            &settings,
                             ip,
-                            startup.elapsed().as_secs(),
                             &format!("Enter an LED count from 1 to {MAX_PIXELS}."),
                         ),
                     )
@@ -394,15 +413,7 @@ async fn exchange(
                     if limit == settings.current_limit_ma || store.save(&changed).is_ok() {
                         **settings = changed;
                         light.borrow_mut().set_current_limit_ma(limit);
-                        html(
-                            200,
-                            settings_page(
-                                settings,
-                                ip,
-                                startup.elapsed().as_secs(),
-                                "Current limit saved.",
-                            ),
-                        )
+                        html(200, settings_page(&settings, ip, "Current limit saved."))
                     } else {
                         html(500, page("Could not save the current limit.", false))
                     }
@@ -410,9 +421,8 @@ async fn exchange(
                     html(
                         400,
                         settings_page(
-                            settings,
+                            &settings,
                             ip,
-                            startup.elapsed().as_secs(),
                             &format!("Enter a current limit from 1 to {MAX_CURRENT_LIMIT_MA} mA."),
                         ),
                     )
@@ -431,7 +441,7 @@ async fn exchange(
                 let change = json!({"on": field(&values,"on") == "1",
                     "bri":field(&values,"brightness").parse::<u8>().unwrap_or(128), "seg":{"col":[channels]}});
                 let _ = light.borrow_mut().update_wled(&change);
-                html(200, controls(*light.borrow(), startup.elapsed().as_secs()))
+                html(200, controls(*light.borrow()))
             }
             ("GET", "/uptime") if !setup => html(
                 200,
@@ -501,10 +511,18 @@ async fn exchange(
         }
     };
     if restart {
-        *restarting = true;
+        shared
+            .restart_at
+            .set(Some(Instant::now() + Duration::from_millis(1500)));
     }
-    drop(device);
-    let (code, mime, output) = response;
+    send(socket, response).await
+}
+
+fn restarting() -> Reply {
+    json_reply(503, json!({"error":"Controller is restarting"}))
+}
+
+async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result<(), ()> {
     let label = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -517,16 +535,8 @@ async fn exchange(
         "HTTP/1.1 {code} {label}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         output.len()
     );
-    let sent = async {
-        socket.write_all(headers.as_bytes()).await?;
-        socket.write_all(output.as_bytes()).await
-    }
-    .await;
-    if restart {
-        Ok(true)
-    } else {
-        sent.map(|()| false).map_err(|_| ())
-    }
+    socket.write_all(headers.as_bytes()).await.map_err(|_| ())?;
+    socket.write_all(output.as_bytes()).await.map_err(|_| ())
 }
 
 fn status(
@@ -537,7 +547,7 @@ fn status(
     started: Instant,
 ) -> Value {
     json!({"ver":concat!("rust-solid-",env!("CARGO_PKG_VERSION")), "arch":"esp32", "flash":4, "name":NAME,
-        "mac":bridge.mac,"deviceId":bridge.device_id,"ip":ip.to_string(),"uptime":started.elapsed().as_secs(),
+        "mac":bridge.mac,"deviceId":option_env!("RUSTRGB_DEVICE_ID").unwrap_or(&bridge.mac),"ip":ip.to_string(),"uptime":started.elapsed().as_secs(),
         "leds":{"count":light.led_count(),"pwr":displayed_current_ma,"maxpwr":light.current_limit_ma(),"rgbw":true,"maxseg":1,"lc":3},
         "wifi":{"ap":ip == AP_IP}, "fxcount":1, "palcount":1})
 }
@@ -583,6 +593,7 @@ fn escape(input: &str) -> String {
 }
 
 fn page(body: &str, setup: bool) -> String {
+    let name = escape(NAME);
     let navigation = if setup {
         ""
     } else {
@@ -590,7 +601,7 @@ fn page(body: &str, setup: bool) -> String {
     };
     format!(
         r#"<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>WLED Solid</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>
 <style>
 :root{{color-scheme:dark;font:1rem system-ui;background:#121619;color:#edf1f2}}
 main{{margin:5vh auto;max-width:27rem;width:90%;padding:1.5rem;box-sizing:border-box;background:#20282d;border-radius:1rem}}
@@ -598,7 +609,7 @@ h1{{margin:0 0 1rem}} nav{{display:flex;gap:1rem;margin-bottom:1.2rem}}
 iframe{{display:block;border:0;width:100%;height:1.65rem}} a{{color:#74e1bd}} label{{display:block;margin:.8rem 0}} input{{accent-color:#74e1bd}}
 input:not([type=checkbox]){{display:block;width:100%;box-sizing:border-box;margin:.25rem 0}}
 button{{font:inherit;background:#74e1bd;color:#142823;border:0;border-radius:.4rem;padding:.5rem .8rem}}
-</style><main><h1>{NAME}</h1>{navigation}{body}</main></html>"#
+</style><main><h1>{name}</h1>{navigation}{body}</main></html>"#
     )
 }
 
@@ -621,7 +632,7 @@ fn wifi_form(action: &str, ssid: &str) -> String {
     )
 }
 
-fn controls(light: Light, _seconds: u64) -> String {
+fn controls(light: Light) -> String {
     let [r, g, b, w] = light.color;
     let checked = if light.on { "checked" } else { "" };
     page(
@@ -638,7 +649,7 @@ fn controls(light: Light, _seconds: u64) -> String {
     )
 }
 
-fn settings_page(settings: &Settings, ip: Ipv4Addr, _seconds: u64, message: &str) -> String {
+fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) -> String {
     let ssid = settings.wifi.as_ref().map_or("", |wifi| wifi.ssid.as_str());
     page(
         &format!(

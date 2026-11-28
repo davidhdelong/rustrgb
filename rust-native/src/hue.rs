@@ -7,6 +7,7 @@ use core::net::Ipv4Addr;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
 use crate::NAME;
 use crate::light::{HueColor, Light, byte, power, rounded_byte};
 
@@ -15,7 +16,6 @@ const USERNAME: &str = "2BLEDHardQrI3WHYTHoMcXHgEspsM8ZZRpSKtBGr";
 
 pub struct Bridge {
     pub mac: String,
-    pub device_id: String,
     pub key: String,
     unique_id: String,
     bridge_id: String,
@@ -31,7 +31,6 @@ impl Bridge {
             bridge_id: format!("{a:02X}{b:02X}{c:02X}FFFE{d:02X}{e:02X}{f:02X}"),
             unique_id: format!("01:{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}:AB-01"),
             key: (u32::from_be_bytes([0, d, e, f]) << 7).to_string(),
-            device_id: mac.clone(),
             mac,
         }
     }
@@ -95,10 +94,6 @@ impl Bridge {
         } else {
             error(2, "/", "devicetype is required")
         }
-    }
-
-    pub fn get(&self, path: &str, light: Light) -> Value {
-        self.get_named(path, light, NAME)
     }
 
     pub fn get_named(&self, path: &str, light: Light, name: &str) -> Value {
@@ -347,7 +342,7 @@ mod tests {
         assert_eq!(light.brightness, 128);
         assert_eq!(light.color, [255, 0, 0, 0]);
         assert_eq!(
-            bridge.get("/api/client/lights", light)[&bridge.key]["state"]["on"],
+            bridge.get_named("/api/client/lights", light, NAME)[&bridge.key]["state"]["on"],
             true
         );
 
