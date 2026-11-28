@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use crate::{
     AP_IP, NAME,
     hue::Bridge,
-    light::{Light, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
+    light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
     ota_metadata::Confirmation,
-    settings::{Credentials, Settings, Store},
+    settings::{Credentials, SaveError, Settings, Store},
     update,
 };
 
@@ -317,7 +317,7 @@ async fn exchange(
                     true,
                 ),
             ),
-            ("GET", "/") => html(200, controls(*light.borrow())),
+            ("GET", "/") => html(200, controls(*light.borrow(), "")),
             ("GET", "/settings") => html(200, settings_page(&settings, ip, wifi_status)),
             ("POST", "/wifi") if form_request && shared.upload.try_lock().is_err() => {
                 json_reply(503, json!({"error":"Firmware upload in progress"}))
@@ -336,17 +336,27 @@ async fn exchange(
                 } else {
                     let mut changed = settings.clone();
                     changed.pending = Some(credentials);
-                    if store.save(&changed).is_ok() {
-                        restart = true;
-                        html(
-                            200,
+                    match store.save(&changed) {
+                        Ok(()) => {
+                            restart = true;
+                            html(
+                                200,
+                                page(
+                                    "Trying the new network. Rejoin your home Wi-Fi. Check your router or the USB console for the controller’s address.",
+                                    setup,
+                                ),
+                            )
+                        }
+                        Err(SaveError::Failed) => {
+                            html(500, page("Could not save the new network.", setup))
+                        }
+                        Err(SaveError::Unverified) => html(
+                            500,
                             page(
-                                "Trying the new network. Rejoin your home Wi-Fi. Check your router or the USB console for the controller’s address.",
+                                "Could not verify the saved network. Submit the settings again before restarting.",
                                 setup,
                             ),
-                        )
-                    } else {
-                        html(500, page("Could not save the new network.", setup))
+                        ),
                     }
                 }
             }
@@ -430,18 +440,24 @@ async fn exchange(
             }
             ("POST", "/light") if !setup && form_request => {
                 let values = form(data);
-                let rgb = field(&values, "rgb");
-                let color = u32::from_str_radix(rgb.trim_start_matches('#'), 16).unwrap_or(0);
-                let channels = [
-                    (color >> 16) as u8,
-                    (color >> 8) as u8,
-                    color as u8,
-                    field(&values, "white").parse::<u8>().unwrap_or(0),
-                ];
-                let change = json!({"on": field(&values,"on") == "1",
-                    "bri":field(&values,"brightness").parse::<u8>().unwrap_or(128), "seg":{"col":[channels]}});
-                let _ = light.borrow_mut().update_wled(&change);
-                html(200, controls(*light.borrow()))
+                let shown = parse_controls(
+                    &values,
+                    ["shown_on", "shown_brightness", "shown_rgb", "shown_white"],
+                );
+                let edited = parse_controls(&values, ["on", "brightness", "rgb", "white"]);
+                match (shown, edited) {
+                    (Some(shown), Some(edited)) => {
+                        light.borrow_mut().apply_controls(shown, edited);
+                        html(200, controls(*light.borrow(), ""))
+                    }
+                    _ => html(
+                        400,
+                        controls(
+                            *light.borrow(),
+                            "Controls refreshed. Make your changes and apply them again.",
+                        ),
+                    ),
+                }
             }
             ("GET", "/uptime") if !setup => html(
                 200,
@@ -584,6 +600,30 @@ fn decode(data: &[u8]) -> Option<String> {
     String::from_utf8(output).ok()
 }
 
+fn parse_controls(
+    values: &[(String, String)],
+    [on, brightness, rgb, white]: [&str; 4],
+) -> Option<LightControls> {
+    let on = match field(values, on).as_str() {
+        "1" => true,
+        "0" | "" => false,
+        _ => return None,
+    };
+    let brightness = field(values, brightness)
+        .parse::<u8>()
+        .ok()
+        .filter(|&value| value > 0)?;
+    let rgb = field(values, rgb);
+    let rgb = rgb.strip_prefix('#').filter(|rgb| rgb.len() == 6)?;
+    let color = u32::from_str_radix(rgb, 16).ok()?;
+    let white = field(values, white).parse().ok()?;
+    Some(LightControls {
+        on,
+        brightness,
+        color: [(color >> 16) as u8, (color >> 8) as u8, color as u8, white],
+    })
+}
+
 fn escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -607,7 +647,7 @@ fn page(body: &str, setup: bool) -> String {
 main{{margin:5vh auto;max-width:27rem;width:90%;padding:1.5rem;box-sizing:border-box;background:#20282d;border-radius:1rem}}
 h1{{margin:0 0 1rem}} nav{{display:flex;gap:1rem;margin-bottom:1.2rem}}
 iframe{{display:block;border:0;width:100%;height:1.65rem}} a{{color:#74e1bd}} label{{display:block;margin:.8rem 0}} input{{accent-color:#74e1bd}}
-input:not([type=checkbox]){{display:block;width:100%;box-sizing:border-box;margin:.25rem 0}}
+input:not([type=checkbox], [type=hidden]){{display:block;width:100%;box-sizing:border-box;margin:.25rem 0}}
 button{{font:inherit;background:#74e1bd;color:#142823;border:0;border-radius:.4rem;padding:.5rem .8rem}}
 </style><main><h1>{name}</h1>{navigation}{body}</main></html>"#
     )
@@ -632,18 +672,28 @@ fn wifi_form(action: &str, ssid: &str) -> String {
     )
 }
 
-fn controls(light: Light) -> String {
+fn controls(light: Light, message: &str) -> String {
     let [r, g, b, w] = light.color;
     let checked = if light.on { "checked" } else { "" };
+    let on = u8::from(light.on);
+    let brightness = light.brightness;
+    let message = if message.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{}</p>", escape(message))
+    };
     page(
         &format!(
-            r##"<iframe title="Controller uptime" src="/uptime"></iframe><form method="post" action="/light">
+            r##"<iframe title="Controller uptime" src="/uptime"></iframe>{message}<form method="post" action="/light">
+<input type="hidden" name="shown_on" value="{on}">
+<input type="hidden" name="shown_brightness" value="{brightness}">
+<input type="hidden" name="shown_rgb" value="#{r:02x}{g:02x}{b:02x}">
+<input type="hidden" name="shown_white" value="{w}">
 <label>Power <input type="checkbox" name="on" value="1" {checked}></label>
-<label>Brightness <input type="range" name="brightness" min="1" max="255" value="{}"></label>
+<label>Brightness <input type="range" name="brightness" min="1" max="255" value="{brightness}"></label>
 <label>Color <input type="color" name="rgb" value="#{r:02x}{g:02x}{b:02x}"></label>
 <label>White <input type="range" name="white" min="0" max="255" value="{w}"></label>
-<button>Apply</button></form>"##,
-            light.brightness
+<button>Apply</button></form>"##
         ),
         false,
     )

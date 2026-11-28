@@ -25,6 +25,12 @@ pub struct Light {
     pub hue: HueColor,
 }
 
+pub struct LightControls {
+    pub on: bool,
+    pub brightness: u8,
+    pub color: [u8; 4],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HueColor {
     Temperature(u16),
@@ -107,6 +113,34 @@ impl Light {
         })
     }
 
+    pub fn apply_controls(&mut self, shown: LightControls, edited: LightControls) {
+        if shown.on != edited.on {
+            self.on = edited.on;
+        }
+        if shown.brightness != edited.brightness {
+            self.brightness = edited.brightness;
+        }
+        let mut color = self.color;
+        if shown.color[..3] != edited.color[..3] {
+            color[..3].copy_from_slice(&edited.color[..3]);
+        }
+        if shown.color[3] != edited.color[3] {
+            color[3] = edited.color[3];
+        }
+        if color != self.color {
+            self.set_color(color);
+        }
+    }
+
+    fn set_color(&mut self, rgbw: [u8; 4]) {
+        self.hue = if rgbw == [0, 0, 0, 255] {
+            HueColor::Temperature(284)
+        } else {
+            HueColor::Xy(crate::hue::rgb_xy(rgbw))
+        };
+        self.color = rgbw;
+    }
+
     pub fn update_wled(&mut self, body: &Value) -> Result<(), &'static str> {
         let object = body.as_object().ok_or("Expected a JSON object")?;
         let mut next = *self;
@@ -183,12 +217,7 @@ impl Light {
             for (channel, value) in rgbw.iter_mut().zip(color) {
                 *channel = byte(value).ok_or("Color channels must be between 0 and 255")?;
             }
-            self.hue = if rgbw == [0, 0, 0, 255] {
-                HueColor::Temperature(284)
-            } else {
-                HueColor::Xy(crate::hue::rgb_xy(rgbw))
-            };
-            self.color = rgbw;
+            self.set_color(rgbw);
         }
         Ok(())
     }
@@ -200,7 +229,7 @@ impl Light {
         }
 
         let [red, green, blue, white] = self.color.map(gamma);
-        let white = if white == 0 {
+        let white = if self.color[3] == 0 {
             red.min(green).min(blue)
         } else {
             white
@@ -250,6 +279,57 @@ pub(crate) fn power(base: f32, exponent: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dim_explicit_white_does_not_reenable_automatic_white() {
+        let mut light = Light::default();
+        light.on = true;
+        light.brightness = 255;
+        light.set_led_count(1);
+        light.color = [180, 180, 180, 0];
+        assert_eq!(light.wire_pixel().0[3], 119);
+        for (white, expected) in [(1, 0), (14, 0), (15, 1)] {
+            light.color[3] = white;
+            assert_eq!(light.wire_pixel().0[3], expected);
+        }
+    }
+
+    #[test]
+    fn stale_controls_preserve_other_changes_and_hue_metadata() {
+        let mut light = Light::default();
+        let bridge = crate::hue::Bridge::new([2, 0, 0, 0, 0, 1]);
+        let path = "/api/client/lights/128/state";
+        let original = || LightControls {
+            on: true,
+            brightness: 128,
+            color: [30, 60, 90, 5],
+        };
+
+        bridge.update(path, &json!({"on": false, "ct": 450}), &mut light);
+        let from_alexa = light;
+        light.apply_controls(
+            original(),
+            LightControls {
+                brightness: 70,
+                ..original()
+            },
+        );
+        assert_eq!(light.brightness, 70);
+        assert!(!light.on);
+        assert_eq!(light.color, from_alexa.color);
+        assert_eq!(light.hue, HueColor::Temperature(450));
+
+        light.apply_controls(
+            original(),
+            LightControls {
+                color: [30, 60, 90, 120],
+                ..original()
+            },
+        );
+        assert_eq!(light.color[..3], from_alexa.color[..3]);
+        assert_eq!(light.color[3], 120);
+        assert_eq!(light.brightness, 70);
+    }
 
     #[test]
     fn configured_white_boot_is_dark_and_turns_on_to_white_only() {

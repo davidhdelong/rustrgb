@@ -1,28 +1,28 @@
 use alloc::string::{String, ToString};
 
-#[cfg(target_os = "none")]
 use crc::{CRC_32_ISO_HDLC, Crc};
-#[cfg(target_os = "none")]
-use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
-#[cfg(target_os = "none")]
-use esp_storage::FlashStorage;
+use embedded_storage::nor_flash::NorFlash;
+
 use serde::{Deserialize, Serialize};
 
 use crate::light::default_current_limit_ma;
-#[cfg(target_os = "none")]
 use crate::light::{MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
 use crate::{NAME, PIXELS};
 
 #[cfg(target_os = "none")]
+pub type Store = SettingsStore<esp_storage::FlashStorage<'static>>;
+
 const SETTINGS_START: u32 = 0x392000;
-#[cfg(target_os = "none")]
 const SECTOR: u32 = 4096;
-#[cfg(target_os = "none")]
 const RECORD: usize = 1024;
-#[cfg(target_os = "none")]
 const MAGIC: &[u8; 4] = b"WLS2";
-#[cfg(target_os = "none")]
 const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    Failed,
+    Unverified,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Credentials {
@@ -73,8 +73,8 @@ impl Default for Settings {
 impl Settings {
     pub fn begin_wifi_trial(
         &mut self,
-        save: impl FnOnce(&Self) -> Result<(), ()>,
-    ) -> Result<Option<Credentials>, ()> {
+        save: impl FnOnce(&Self) -> Result<(), SaveError>,
+    ) -> Result<Option<Credentials>, SaveError> {
         let pending = self.pending.take();
         if pending.is_some() {
             // Persist the fallback before attempting a network that may fail or lose power.
@@ -86,25 +86,25 @@ impl Settings {
     pub fn commit_wifi_trial(
         &mut self,
         candidate: Credentials,
-        save: impl FnOnce(&Self) -> Result<(), ()>,
-    ) -> Result<(), ()> {
+        save: impl FnOnce(&Self) -> Result<(), SaveError>,
+    ) -> Result<(), SaveError> {
         let mut connected = self.clone();
         connected.wifi = Some(candidate);
-        save(&connected)?;
-        *self = connected;
-        Ok(())
+        let result = save(&connected);
+        if result != Err(SaveError::Failed) {
+            *self = connected;
+        }
+        result
     }
 }
 
-#[cfg(target_os = "none")]
-pub struct Store {
-    pub flash: FlashStorage<'static>,
+pub struct SettingsStore<F> {
+    pub flash: F,
     sequence: u32,
 }
 
-#[cfg(target_os = "none")]
-impl Store {
-    pub fn open(flash: FlashStorage<'static>) -> (Self, Settings) {
+impl<F: NorFlash> SettingsStore<F> {
+    pub fn open(flash: F) -> (Self, Settings) {
         let mut store = Self { flash, sequence: 0 };
         let saved = [SETTINGS_START, SETTINGS_START + SECTOR]
             .into_iter()
@@ -124,9 +124,18 @@ impl Store {
         }
     }
 
-    fn read(&mut self, offset: u32) -> Option<(u32, Settings)> {
+    fn read_sector(&mut self, address: u32) -> Result<[u8; RECORD], SaveError> {
         let mut data = [0; RECORD];
-        self.flash.read(offset, &mut data).ok()?;
+        for _ in 0..3 {
+            if self.flash.read(address, &mut data).is_ok() {
+                return Ok(data);
+            }
+        }
+        Err(SaveError::Failed)
+    }
+
+    fn read(&mut self, offset: u32) -> Option<(u32, Settings)> {
+        let data = self.read_sector(offset).ok()?;
         if data.get(..4)? != MAGIC {
             return None;
         }
@@ -143,28 +152,37 @@ impl Store {
             .flatten()
     }
 
-    pub fn save(&mut self, settings: &Settings) -> Result<(), ()> {
-        let payload = serde_json::to_vec(settings).map_err(|_| ())?;
+    pub fn save(&mut self, settings: &Settings) -> Result<(), SaveError> {
+        let payload = serde_json::to_vec(settings).map_err(|_| SaveError::Failed)?;
         if payload.len() > RECORD - 16 {
-            return Err(());
+            return Err(SaveError::Failed);
         }
-        let sequence = self.sequence.checked_add(1).ok_or(())?;
+        let sequence = self.sequence.checked_add(1).ok_or(SaveError::Failed)?;
         let address = SETTINGS_START + sequence % 2 * SECTOR;
         let mut data = [0xff; RECORD];
-        data[..4].copy_from_slice(MAGIC);
         data[4..8].copy_from_slice(&sequence.to_le_bytes());
         data[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         data[12..16].copy_from_slice(&CRC.checksum(&payload).to_le_bytes());
         data[16..16 + payload.len()].copy_from_slice(&payload);
         self.flash
             .erase(address, address + SECTOR)
-            .map_err(|_| ())?;
-        self.flash.write(address, &data).map_err(|_| ())?;
-        if self
-            .read(address)
-            .is_none_or(|(actual, _)| actual != sequence)
-        {
-            return Err(());
+            .map_err(|_| SaveError::Failed)?;
+
+        // The boot reader ignores this sector until the verified record gets its magic marker.
+        self.flash
+            .write(address + 4, &data[4..])
+            .map_err(|_| SaveError::Failed)?;
+        if self.read_sector(address)? != data {
+            return Err(SaveError::Failed);
+        }
+        if self.flash.write(address, MAGIC).is_err() {
+            data[..4].copy_from_slice(MAGIC);
+            if self.read_sector(address) != Ok(data) {
+                return match self.flash.erase(address, address + SECTOR) {
+                    Ok(()) => Err(SaveError::Failed),
+                    Err(_) => Err(SaveError::Unverified),
+                };
+            }
         }
         self.sequence = sequence;
         Ok(())
@@ -175,11 +193,154 @@ impl Store {
 mod tests {
     use super::*;
 
+    use embedded_storage::nor_flash::{ErrorType, NorFlashErrorKind, ReadNorFlash};
+
+    struct Flash {
+        sectors: [[u8; RECORD]; 2],
+        read_failures: u8,
+        fail_reads_after_staging: u8,
+        fail_after_marker: bool,
+        fail_to_check_marker: bool,
+        block_erase: bool,
+    }
+
+    impl Flash {
+        fn new() -> Self {
+            Self {
+                sectors: [[0xff; RECORD]; 2],
+                read_failures: 0,
+                fail_reads_after_staging: 0,
+                fail_after_marker: false,
+                fail_to_check_marker: false,
+                block_erase: false,
+            }
+        }
+
+        fn address(offset: u32) -> (usize, usize) {
+            let offset = offset - SETTINGS_START;
+            ((offset / SECTOR) as usize, (offset % SECTOR) as usize)
+        }
+    }
+
+    impl ErrorType for Flash {
+        type Error = NorFlashErrorKind;
+    }
+
+    impl ReadNorFlash for Flash {
+        const READ_SIZE: usize = 4;
+
+        fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            if self.read_failures > 0 {
+                self.read_failures -= 1;
+                return Err(NorFlashErrorKind::Other);
+            }
+            let (sector, start) = Self::address(offset);
+            bytes.copy_from_slice(&self.sectors[sector][start..start + bytes.len()]);
+            Ok(())
+        }
+
+        fn capacity(&self) -> usize {
+            (SETTINGS_START + 2 * SECTOR) as usize
+        }
+    }
+
+    impl NorFlash for Flash {
+        const WRITE_SIZE: usize = 4;
+        const ERASE_SIZE: usize = SECTOR as usize;
+
+        fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+            assert_eq!(to - from, SECTOR);
+            if self.block_erase {
+                return Err(NorFlashErrorKind::Other);
+            }
+            let (sector, _) = Self::address(from);
+            self.sectors[sector].fill(0xff);
+            Ok(())
+        }
+
+        fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+            let (sector, start) = Self::address(offset);
+            let range = &mut self.sectors[sector][start..start + bytes.len()];
+            assert!(range.iter().all(|&byte| byte == 0xff));
+            range.copy_from_slice(bytes);
+            if start == MAGIC.len() {
+                self.read_failures = self.fail_reads_after_staging;
+            } else if self.fail_after_marker {
+                if self.fail_to_check_marker {
+                    self.read_failures = 3;
+                    self.block_erase = true;
+                }
+                return Err(NorFlashErrorKind::Other);
+            }
+            Ok(())
+        }
+    }
+
     fn credentials(ssid: &str) -> Credentials {
         Credentials {
             ssid: ssid.into(),
             password: "test-password".into(),
         }
+    }
+
+    #[test]
+    fn retries_transient_read_error_before_committing_settings() {
+        let (mut store, mut settings) = SettingsStore::open(Flash::new());
+        settings.wifi = Some(credentials("saved"));
+        store.save(&settings).unwrap();
+        store.flash.fail_reads_after_staging = 1;
+        settings
+            .commit_wifi_trial(credentials("trial"), |changed| store.save(changed))
+            .unwrap();
+
+        assert_eq!(settings.wifi.unwrap().ssid, "trial");
+        let (_, reopened) = SettingsStore::open(store.flash);
+        assert_eq!(reopened.wifi.unwrap().ssid, "trial");
+    }
+
+    #[test]
+    fn unverifiable_staged_record_never_replaces_saved_credentials() {
+        let (mut store, mut settings) = SettingsStore::open(Flash::new());
+        settings.wifi = Some(credentials("saved"));
+        store.save(&settings).unwrap();
+        store.flash.fail_reads_after_staging = 3;
+        assert_eq!(
+            settings.commit_wifi_trial(credentials("trial"), |changed| store.save(changed)),
+            Err(SaveError::Failed)
+        );
+
+        assert_eq!(settings.wifi.unwrap().ssid, "saved");
+        let (_, reopened) = SettingsStore::open(store.flash);
+        assert_eq!(reopened.wifi.unwrap().ssid, "saved");
+    }
+
+    #[test]
+    fn completed_marker_write_is_recognized_even_if_flash_reports_error() {
+        let (mut store, mut settings) = SettingsStore::open(Flash::new());
+        settings.wifi = Some(credentials("saved"));
+        store.save(&settings).unwrap();
+        store.flash.fail_after_marker = true;
+        settings
+            .commit_wifi_trial(credentials("trial"), |changed| store.save(changed))
+            .unwrap();
+
+        assert_eq!(settings.wifi.unwrap().ssid, "trial");
+        let (_, reopened) = SettingsStore::open(store.flash);
+        assert_eq!(reopened.wifi.unwrap().ssid, "trial");
+    }
+
+    #[test]
+    fn reports_uncertainty_if_marker_cannot_be_verified_or_removed() {
+        let (mut store, mut settings) = SettingsStore::open(Flash::new());
+        settings.wifi = Some(credentials("saved"));
+        store.save(&settings).unwrap();
+        store.flash.fail_after_marker = true;
+        store.flash.fail_to_check_marker = true;
+        assert_eq!(
+            settings.commit_wifi_trial(credentials("trial"), |changed| store.save(changed)),
+            Err(SaveError::Unverified)
+        );
+        assert_eq!(settings.wifi.unwrap().ssid, "trial");
     }
 
     #[test]
@@ -193,7 +354,7 @@ mod tests {
             let previous = settings.wifi.as_ref().map(|wifi| wifi.ssid.clone());
             let result = settings.begin_wifi_trial(|fallback| {
                 assert!(fallback.pending.is_none());
-                Err(())
+                Err(SaveError::Failed)
             });
             assert!(result.is_err());
             assert!(settings.pending.is_none());
@@ -222,7 +383,7 @@ mod tests {
         assert!(candidate.valid());
         assert!(
             settings
-                .commit_wifi_trial(candidate.clone(), |_| Err(()))
+                .commit_wifi_trial(candidate.clone(), |_| Err(SaveError::Failed))
                 .is_err()
         );
         assert_eq!(settings.wifi.as_ref().unwrap().ssid, "saved");

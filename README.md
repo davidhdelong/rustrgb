@@ -4,6 +4,12 @@ RustRGB is a bare-metal Rust firmware for revision 3 of the original ESP32 with 
 
 The firmware defaults to 270 LEDs on GPIO 16. Settings controls Wi-Fi, the Alexa device name, LED count, the current limit, and OTA updates. Power and color changes sweep inward from the strip ends over five seconds.
 
+## Supported LEDs
+
+Use individually addressable **SK6812 RGBW** pixels in **GRBW** order (green, red, blue, white), or compatible pixels with the same 800 kbit/s timing and 32-bit format. Check the datasheet for your exact part to confirm the byte order. The firmware sends one data stream on GPIO 16 with a dedicated white channel. Set the strip length in Settings from 1 to 600 pixels. [SK6812 RGBW specifications](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf)
+
+## Build and test
+
 - [Build, flash, and update RustRGB](rust-native/README.md)
 - [Host tests and LAN verification tool](rust-solid/README.md)
 

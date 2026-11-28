@@ -48,7 +48,7 @@ mod web;
 use animation::{Pixel, Sweep, cap_frame};
 use hue::Bridge;
 use light::{Light, MAX_PIXELS};
-use settings::{Credentials, Store};
+use settings::{Credentials, SaveError, Store};
 
 pub const NAME: &str = match option_env!("RUSTRGB_NAME") {
     Some(name) => name,
@@ -101,8 +101,12 @@ async fn main(spawner: Spawner) -> ! {
     let mut wifi_status = "";
     let pending = match settings.begin_wifi_trial(|fallback| store.save(fallback)) {
         Ok(pending) => pending,
-        Err(()) => {
-            wifi_status = "Could not save the Wi-Fi trial. Using existing network settings.";
+        Err(error) => {
+            wifi_status = if error == SaveError::Unverified {
+                "Could not verify the saved Wi-Fi trial. Using existing settings for this session."
+            } else {
+                "Could not save the Wi-Fi trial. Using existing network settings."
+            };
             println!("{wifi_status}");
             None
         }
@@ -161,13 +165,22 @@ async fn main(spawner: Spawner) -> ! {
             .is_err()
         {
             Some("The new connection failed. Using the previous network.")
-        } else if settings
-            .commit_wifi_trial(candidate, |connected| store.save(connected))
-            .is_err()
-        {
-            Some("Could not save the new network. Using the previous network.")
         } else {
-            None
+            match settings.commit_wifi_trial(candidate, |connected| store.save(connected)) {
+                Ok(()) => {
+                    wifi_status = "Connected to the new network.";
+                    None
+                }
+                Err(SaveError::Failed) => {
+                    Some("Could not save the new network. Using the previous network.")
+                }
+                Err(SaveError::Unverified) => {
+                    wifi_status =
+                        "Connected to the new network. Could not verify that it was saved.";
+                    println!("{wifi_status}");
+                    None
+                }
+            }
         };
         if let Some(message) = fallback {
             wifi_status = message;
@@ -188,8 +201,6 @@ async fn main(spawner: Spawner) -> ! {
             } else {
                 esp_hal::system::software_reset();
             }
-        } else {
-            wifi_status = "Connected to the new network.";
         }
     }
     let mut initial_light = Light::default();
@@ -224,7 +235,7 @@ async fn main(spawner: Spawner) -> ! {
                     if let Some(ip) = stack.config_v4() {
                         println!("{NAME} ready at http://{}/", ip.address.address());
                     }
-                    let _ = wifi.wait_for_disconnect_async().await;
+                    stack.wait_link_down().await;
                 }
             }
         },
@@ -336,7 +347,10 @@ fn access_point(ssid: &str) -> Config {
 
 async fn join_station(wifi: &mut WifiController<'_>, stack: Stack<'_>) {
     loop {
-        if wifi.is_connected() || wifi.connect_async().await.is_ok() {
+        if !wifi.is_connected() {
+            let _ = with_timeout(Duration::from_secs(15), wifi.connect_async()).await;
+        }
+        if wifi.is_connected() {
             if with_timeout(Duration::from_secs(15), stack.wait_config_up())
                 .await
                 .is_ok()
@@ -344,7 +358,7 @@ async fn join_station(wifi: &mut WifiController<'_>, stack: Stack<'_>) {
             {
                 return;
             }
-            let _ = wifi.disconnect_async().await;
+            let _ = with_timeout(Duration::from_secs(3), wifi.disconnect_async()).await;
         }
         Timer::after_secs(3).await;
     }
