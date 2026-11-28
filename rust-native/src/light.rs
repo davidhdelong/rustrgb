@@ -76,9 +76,13 @@ impl Light {
         self.led_count = count;
     }
 
-    #[cfg(target_os = "none")]
-    pub(crate) fn visible_color(self) -> Option<[u8; 4]> {
-        (self.on && self.segment_on).then_some(self.color)
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn visible_color_and_brightness(self) -> Option<([u8; 4], u32)> {
+        (self.on && self.segment_on).then_some((self.color, self.effective_brightness()))
+    }
+
+    fn effective_brightness(self) -> u32 {
+        u32::from(self.brightness) * u32::from(self.segment_brightness)
     }
 
     #[cfg(target_os = "none")]
@@ -234,7 +238,7 @@ impl Light {
         } else {
             white
         };
-        let brightness = u32::from(self.brightness) * u32::from(self.segment_brightness);
+        let brightness = self.effective_brightness();
         let desired = [green, red, blue, white]
             .map(|channel| (u32::from(channel) * brightness + 32_512) / 65_025);
         let sum: u32 = desired.iter().sum();
@@ -279,6 +283,30 @@ pub(crate) fn power(base: f32, exponent: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_brightness_tracks_global_and_segment_dimming() {
+        let mut light = Light {
+            on: true,
+            ..Light::default()
+        };
+        let initial = light.visible_color_and_brightness();
+        light.update_wled(&json!({"bri": 64})).unwrap();
+        let dimmed = light.visible_color_and_brightness();
+        assert_ne!(dimmed, initial);
+
+        light.update_wled(&json!({"seg": {"bri": 96}})).unwrap();
+        let segment_dimmed = light.visible_color_and_brightness();
+        assert_ne!(segment_dimmed, dimmed);
+        light.set_current_limit_ma(900);
+        assert_eq!(light.visible_color_and_brightness(), segment_dimmed);
+
+        light.update_wled(&json!({"on": false})).unwrap();
+        light
+            .update_wled(&json!({"on": false, "bri": 240}))
+            .unwrap();
+        assert_eq!(light.visible_color_and_brightness(), None);
+    }
 
     #[test]
     fn dim_explicit_white_does_not_reenable_automatic_white() {

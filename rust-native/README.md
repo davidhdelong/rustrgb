@@ -6,7 +6,7 @@ The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 m
 
 Set the number of connected pixels in **Settings → LED strip**. The controller keeps your existing count of 270 by default and accepts 1–600 pixels. The same section lets you set the estimated current limit from 1 to 4,000 mA. Both settings take effect immediately and survive reboots. When the limit is below estimated idle draw, the LEDs go dark and the controller still reports idle draw.
 
-Power and color changes take five seconds and sweep from both physical ends of the strip toward the center. Brightness-only changes apply immediately.
+Power, color, and brightness changes take five seconds and sweep from both physical ends of the strip toward the center.
 
 ## Install and connect
 

@@ -2,7 +2,7 @@
 
 RustRGB is a bare-metal Rust firmware for revision 3 of the original ESP32 with 4 MB of flash. It controls a single solid GRBW LED strip with a local web interface and Alexa compatibility.
 
-The firmware defaults to 270 LEDs on GPIO 16. Settings controls Wi-Fi, the Alexa device name, LED count, the current limit, and OTA updates. Power and color changes sweep inward from the strip ends over five seconds.
+The firmware defaults to 270 LEDs on GPIO 16. Settings controls Wi-Fi, the Alexa device name, LED count, the current limit, and OTA updates. Power, color, and brightness changes sweep inward from the strip ends over five seconds.
 
 ## Supported LEDs
 

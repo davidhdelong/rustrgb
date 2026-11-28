@@ -275,7 +275,9 @@ async fn main(spawner: Spawner) -> ! {
                     let count = requested.led_count();
                     if count != commanded.led_count() || count != displayed_count {
                         sweep.cancel();
-                    } else if requested.visible_color() != commanded.visible_color() {
+                    } else if requested.visible_color_and_brightness()
+                        != commanded.visible_color_and_brightness()
+                    {
                         sweep.start(&displayed[..count], now_ms);
                     }
                     commanded = requested;

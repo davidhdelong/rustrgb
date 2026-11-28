@@ -125,6 +125,39 @@ mod tests {
     }
 
     #[test]
+    fn brightness_sweeps_inward_when_dimming_and_brightening() {
+        use crate::light::Light;
+        use serde_json::json;
+
+        let mut light = Light::default();
+        light.set_led_count(5);
+        light.update_wled(&json!({"bri": 200})).unwrap();
+        let bright = light.wire_pixel().0;
+        let mut frame = [bright; 5];
+        let mut sweep = Sweep::new();
+
+        let previous = light.visible_color_and_brightness();
+        light.update_wled(&json!({"bri": 60})).unwrap();
+        assert_ne!(light.visible_color_and_brightness(), previous);
+        let dim = light.wire_pixel().0;
+        sweep.start(&frame, 0);
+        sweep.render(300, dim, &mut frame);
+        assert!(dim[3] < frame[0][3] && frame[0][3] < bright[3]);
+        assert_eq!(frame[0], frame[4]);
+        assert_eq!(frame[1..4], [bright; 3]);
+        sweep.render(DURATION_MS, dim, &mut frame);
+        assert_eq!(frame, [dim; 5]);
+
+        sweep.start(&frame, DURATION_MS);
+        sweep.render(DURATION_MS + 300, bright, &mut frame);
+        assert!(dim[3] < frame[0][3] && frame[0][3] < bright[3]);
+        assert_eq!(frame[0], frame[4]);
+        assert_eq!(frame[1..4], [dim; 3]);
+        sweep.render(2 * DURATION_MS, bright, &mut frame);
+        assert_eq!(frame, [bright; 5]);
+    }
+
+    #[test]
     fn one_pixel_uses_the_full_duration() {
         let mut sweep = Sweep::new();
         let mut frame = [[0; 4]; 1];
