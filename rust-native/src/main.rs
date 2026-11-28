@@ -38,6 +38,7 @@ use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
 mod animation;
+mod color;
 mod hue;
 mod light;
 mod ota_metadata;
@@ -206,6 +207,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut initial_light = Light::default();
     initial_light.set_led_count(settings.led_count);
     initial_light.set_current_limit_ma(settings.current_limit_ma);
+    initial_light.set_white_temperature_kelvin(settings.white_temperature_kelvin);
     let light = RefCell::new(initial_light);
     let displayed_current_ma = Cell::new(initial_light.frame_current_ma(0));
     let button = Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up));

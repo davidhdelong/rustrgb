@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 #[cfg(test)]
 use crate::NAME;
+use crate::color::{self, kelvin_from_mired, srgb_to_linear, temperature_xy};
 use crate::light::{HueColor, Light, byte, power, rounded_byte};
 
 const DEVICE_TYPE: &str = "urn:schemas-upnp-org:device:Basic:1";
@@ -112,9 +113,33 @@ impl Bridge {
     }
 
     fn light(&self, light: Light, name: &str) -> Value {
+        let reported_xy = || match light.white_temperature_kelvin() {
+            Some(kelvin) => color::rgb_xy(light.color, kelvin),
+            None => rgb_xy(light.color),
+        };
         let (mode, hue, sat, xy, ct) = match light.hue {
-            HueColor::Temperature(ct) => ("ct", 0, 0, rgb_xy(light.color), ct),
-            HueColor::Hs { hue, sat } => ("hs", hue, sat, rgb_xy(light.color), 284),
+            HueColor::Rgb if light.color == [0, 0, 0, 255] => {
+                let (xy, ct) = light.white_temperature_kelvin().map_or_else(
+                    || (rgb_xy(light.color), 284),
+                    |kelvin| {
+                        (
+                            temperature_xy(kelvin),
+                            (1_000_000 / u32::from(kelvin)) as u16,
+                        )
+                    },
+                );
+                ("ct", 0, 0, xy, ct)
+            }
+            HueColor::Rgb => ("xy", 0, 0, reported_xy(), 284),
+            HueColor::Temperature(ct) => {
+                let xy = if light.white_temperature_kelvin().is_some() {
+                    temperature_xy(kelvin_from_mired(ct))
+                } else {
+                    rgb_xy(light.color)
+                };
+                ("ct", 0, 0, xy, ct)
+            }
+            HueColor::Hs { hue, sat } => ("hs", hue, sat, reported_xy(), 284),
             HueColor::Xy(xy) => ("xy", 0, 0, xy, 284),
         };
         json!({
@@ -213,15 +238,6 @@ fn apply(body: &Map<String, Value>, mut light: Light) -> Result<Light, &'static 
         return Err("unsupported state property");
     }
     Ok(light)
-}
-
-fn srgb_to_linear(value: u8) -> f32 {
-    let value = f32::from(value) / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        power((value + 0.055) / 1.055, 2.4)
-    }
 }
 
 pub(crate) fn rgb_xy([r, g, b, w]: [u8; 4]) -> [f32; 2] {

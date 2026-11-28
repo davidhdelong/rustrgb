@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::PIXELS;
+use crate::{PIXELS, color};
 
 pub const DEFAULT_CURRENT_LIMIT_MA: u32 = 2_000;
 #[cfg(any(target_os = "none", test))]
@@ -23,6 +23,8 @@ pub struct Light {
     #[serde(default = "default_current_limit_ma")]
     current_limit_ma: u32,
     pub hue: HueColor,
+    #[serde(default)]
+    white_temperature_kelvin: Option<u16>,
 }
 
 pub struct LightControls {
@@ -33,6 +35,7 @@ pub struct LightControls {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HueColor {
+    Rgb,
     Temperature(u16),
     Hs { hue: u16, sat: u8 },
     Xy([f32; 2]),
@@ -48,7 +51,8 @@ impl Default for Light {
             segment_brightness: 255,
             led_count: PIXELS,
             current_limit_ma: default_current_limit_ma(),
-            hue: HueColor::Temperature(284),
+            hue: HueColor::Rgb,
+            white_temperature_kelvin: None,
         }
     }
 }
@@ -76,9 +80,21 @@ impl Light {
         self.led_count = count;
     }
 
+    pub fn set_white_temperature_kelvin(&mut self, kelvin: Option<u16>) {
+        self.white_temperature_kelvin = kelvin.filter(|&value| color::valid_white_kelvin(value));
+    }
+
+    pub fn white_temperature_kelvin(self) -> Option<u16> {
+        self.white_temperature_kelvin
+    }
+
     #[cfg(target_os = "none")]
-    pub(crate) fn visible_color(self) -> Option<[u8; 4]> {
-        (self.on && self.segment_on).then_some(self.color)
+    pub(crate) fn visible_color(self) -> Option<([u8; 4], HueColor, Option<u16>)> {
+        (self.on && self.segment_on).then_some((
+            self.color,
+            self.hue,
+            self.white_temperature_kelvin,
+        ))
     }
 
     #[cfg(target_os = "none")]
@@ -121,11 +137,18 @@ impl Light {
             self.brightness = edited.brightness;
         }
         let mut color = self.color;
-        if shown.color[..3] != edited.color[..3] {
+        let rgb_changed = shown.color[..3] != edited.color[..3];
+        if rgb_changed {
             color[..3].copy_from_slice(&edited.color[..3]);
         }
         if shown.color[3] != edited.color[3] {
             color[3] = edited.color[3];
+        } else if rgb_changed
+            && self.white_temperature_kelvin.is_some()
+            && color[3] == shown.color[3]
+        {
+            // Start a new RGB color with automatic white unless the user edited White.
+            color[3] = 0;
         }
         if color != self.color {
             self.set_color(color);
@@ -133,11 +156,7 @@ impl Light {
     }
 
     fn set_color(&mut self, rgbw: [u8; 4]) {
-        self.hue = if rgbw == [0, 0, 0, 255] {
-            HueColor::Temperature(284)
-        } else {
-            HueColor::Xy(crate::hue::rgb_xy(rgbw))
-        };
+        self.hue = HueColor::Rgb;
         self.color = rgbw;
     }
 
@@ -228,11 +247,30 @@ impl Light {
             return ([0; 4], standby_ma);
         }
 
-        let [red, green, blue, white] = self.color.map(gamma);
-        let white = if self.color[3] == 0 {
-            red.min(green).min(blue)
-        } else {
-            white
+        let [red, green, blue, white] = match self.white_temperature_kelvin {
+            Some(native) => match self.hue {
+                HueColor::Temperature(mired) => {
+                    color::render_temperature(color::kelvin_from_mired(mired), native)
+                }
+                HueColor::Xy(xy) => color::render_xy(xy, native),
+                HueColor::Rgb | HueColor::Hs { .. } => {
+                    let [r, g, b, w] = self.color;
+                    color::render_rgb([r, g, b], w, native)
+                }
+            },
+            None => {
+                let [r, g, b, w] = self.color.map(gamma);
+                [
+                    r,
+                    g,
+                    b,
+                    if self.color[3] == 0 {
+                        r.min(g).min(b)
+                    } else {
+                        w
+                    },
+                ]
+            }
         };
         let brightness = u32::from(self.brightness) * u32::from(self.segment_brightness);
         let desired = [green, red, blue, white]
@@ -329,6 +367,58 @@ mod tests {
         assert_eq!(light.color[..3], from_alexa.color[..3]);
         assert_eq!(light.color[3], 120);
         assert_eq!(light.brightness, 70);
+    }
+
+    #[test]
+    fn calibrated_color_picker_does_not_carry_full_white_into_a_new_color() {
+        let mut light = Light::default();
+        light.set_white_temperature_kelvin(Some(3_000));
+        let shown = || LightControls {
+            on: false,
+            brightness: 128,
+            color: [0, 0, 0, 255],
+        };
+        light.apply_controls(
+            shown(),
+            LightControls {
+                color: [255, 128, 0, 255],
+                ..shown()
+            },
+        );
+        assert_eq!(light.color, [255, 128, 0, 0]);
+        light.apply_controls(
+            shown(),
+            LightControls {
+                color: [255, 128, 0, 120],
+                ..shown()
+            },
+        );
+        assert_eq!(light.color, [255, 128, 0, 120]);
+        light.apply_controls(
+            shown(),
+            LightControls {
+                color: [255, 255, 0, 255],
+                ..shown()
+            },
+        );
+        assert_eq!(light.color, [255, 255, 0, 120]);
+    }
+
+    #[test]
+    fn calibrated_hue_white_uses_the_selected_strip_temperature_and_current_limit() {
+        let mut light = Light::default();
+        light.set_white_temperature_kelvin(Some(4_000));
+        light.set_current_limit_ma(650);
+        let bridge = crate::hue::Bridge::new([2, 0, 0, 0, 0, 1]);
+        bridge.update(
+            "/api/client/lights/128/state",
+            &json!({"on": true, "ct": 250}),
+            &mut light,
+        );
+        let (pixel, draw) = light.wire_pixel();
+        assert_eq!(pixel[..3], [0; 3]);
+        assert!(pixel[3] > 0);
+        assert!(draw <= 650);
     }
 
     #[test]
