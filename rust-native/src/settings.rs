@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::light::default_current_limit_ma;
 use crate::light::{MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
-use crate::{NAME, PIXELS, color::valid_white_kelvin};
+use crate::{NAME, PIXELS};
 
 #[cfg(target_os = "none")]
 pub type Store = SettingsStore<esp_storage::FlashStorage<'static>>;
@@ -51,8 +51,6 @@ pub struct Settings {
     pub led_count: usize,
     #[serde(default = "default_current_limit_ma")]
     pub current_limit_ma: u32,
-    #[serde(default)]
-    pub white_temperature_kelvin: Option<u16>,
 }
 
 const fn default_led_count() -> usize {
@@ -68,7 +66,6 @@ impl Default for Settings {
             update_key: String::new(),
             led_count: default_led_count(),
             current_limit_ma: default_current_limit_ma(),
-            white_temperature_kelvin: None,
         }
     }
 }
@@ -121,9 +118,6 @@ impl<F: NorFlash> SettingsStore<F> {
             if !(1..=MAX_CURRENT_LIMIT_MA).contains(&settings.current_limit_ma) {
                 settings.current_limit_ma = default_current_limit_ma();
             }
-            settings.white_temperature_kelvin = settings
-                .white_temperature_kelvin
-                .filter(|&kelvin| valid_white_kelvin(kelvin));
             (store, settings)
         } else {
             (store, Settings::default())
@@ -287,24 +281,6 @@ mod tests {
             ssid: ssid.into(),
             password: "test-password".into(),
         }
-    }
-
-    #[test]
-    fn color_setting_loads_old_records_and_persists_the_selected_temperature() {
-        let old_record = br#"{"wifi":null,"pending":null,"alexa_name":"Test","update_key":""}"#;
-        let mut settings: Settings = serde_json::from_slice(old_record).unwrap();
-        assert_eq!(settings.white_temperature_kelvin, None);
-
-        let (mut store, _) = SettingsStore::open(Flash::new());
-        settings.white_temperature_kelvin = Some(4_500);
-        store.save(&settings).unwrap();
-        let (mut store, mut settings) = SettingsStore::open(store.flash);
-        assert_eq!(settings.white_temperature_kelvin, Some(4_500));
-
-        settings.white_temperature_kelvin = Some(10_001);
-        store.save(&settings).unwrap();
-        let (_, settings) = SettingsStore::open(store.flash);
-        assert_eq!(settings.white_temperature_kelvin, None);
     }
 
     #[test]

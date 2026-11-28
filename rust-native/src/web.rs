@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 
 use crate::{
     AP_IP, NAME,
-    color::{MAX_WHITE_KELVIN, MIN_WHITE_KELVIN, valid_white_kelvin},
     hue::Bridge,
     light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
     ota_metadata::Confirmation,
@@ -439,43 +438,6 @@ async fn exchange(
                     )
                 }
             }
-            ("POST", "/settings/color") if !setup && form_request => {
-                let value = field(&form(data), "white_temperature_kelvin");
-                let temperature = if value.trim().is_empty() {
-                    Some(None)
-                } else {
-                    value
-                        .trim()
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|&kelvin| valid_white_kelvin(kelvin))
-                        .map(Some)
-                };
-                if let Some(temperature) = temperature {
-                    let mut changed = settings.clone();
-                    changed.white_temperature_kelvin = temperature;
-                    if temperature == settings.white_temperature_kelvin
-                        || store.save(&changed).is_ok()
-                    {
-                        **settings = changed;
-                        light.borrow_mut().set_white_temperature_kelvin(temperature);
-                        html(200, settings_page(&settings, ip, "Color settings saved."))
-                    } else {
-                        html(500, page("Could not save the color settings.", false))
-                    }
-                } else {
-                    html(
-                        400,
-                        settings_page(
-                            &settings,
-                            ip,
-                            &format!(
-                                "Enter a white LED temperature from {MIN_WHITE_KELVIN} to {MAX_WHITE_KELVIN} K, or leave it blank for WLED Dual."
-                            ),
-                        ),
-                    )
-                }
-            }
             ("POST", "/light") if !setup && form_request => {
                 let values = form(data);
                 let shown = parse_controls(
@@ -530,8 +492,7 @@ async fn exchange(
                 json!({
                     "alexa_name": settings.alexa_name, "ssid":settings.wifi.as_ref().map(|w| &w.ssid),
                     "uptime":startup.elapsed().as_secs(), "ip":ip.to_string(), "wifi_status": wifi_status,
-                    "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma,
-                    "white_temperature_kelvin":settings.white_temperature_kelvin
+                    "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma
                 }),
             ),
             ("POST", "/json" | "/json/state")
@@ -716,11 +677,6 @@ fn controls(light: Light, message: &str) -> String {
     let checked = if light.on { "checked" } else { "" };
     let on = u8::from(light.on);
     let brightness = light.brightness;
-    let color_help = if light.white_temperature_kelvin().is_some() {
-        "<small>New RGB colors start with automatic white. Change White in the same edit to mix it in.</small>"
-    } else {
-        ""
-    };
     let message = if message.is_empty() {
         String::new()
     } else {
@@ -736,7 +692,7 @@ fn controls(light: Light, message: &str) -> String {
 <label>Power <input type="checkbox" name="on" value="1" {checked}></label>
 <label>Brightness <input type="range" name="brightness" min="1" max="255" value="{brightness}"></label>
 <label>Color <input type="color" name="rgb" value="#{r:02x}{g:02x}{b:02x}"></label>
-<label>White <input type="range" name="white" min="0" max="255" value="{w}"></label>{color_help}
+<label>White <input type="range" name="white" min="0" max="255" value="{w}"></label>
 <button>Apply</button></form>"##
         ),
         false,
@@ -745,9 +701,6 @@ fn controls(light: Light, message: &str) -> String {
 
 fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) -> String {
     let ssid = settings.wifi.as_ref().map_or("", |wifi| wifi.ssid.as_str());
-    let temperature = settings
-        .white_temperature_kelvin
-        .map_or_else(String::new, |kelvin| kelvin.to_string());
     page(
         &format!(
             r#"<iframe title="Controller uptime" src="/uptime"></iframe><p>IP address {ip}</p><p>{}</p>
@@ -757,11 +710,6 @@ fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) -> String {
 <form action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{}" required></label>
 <button>Save current limit</button></form>
-<form action="/settings/color" method="post"><label>SK6812 white LED temperature (K)
-<input type="number" name="white_temperature_kelvin" min="{MIN_WHITE_KELVIN}" max="{MAX_WHITE_KELVIN}" step="1" list="white-temperatures" value="{temperature}" aria-describedby="white-help"></label>
-<datalist id="white-temperatures"><option value="2700"><option value="3000"><option value="4000"><option value="4500"><option value="6000"><option value="6500"></datalist>
-<p id="white-help">Enter the rating of your strip's white LEDs to enable SK6812 color correction. Leave blank for WLED Dual.</p>
-<button>Save color settings</button></form>
 <h2>Alexa</h2><form action="/settings/name" method="post"><label>Device name
 <input name="name" value="{}" required maxlength="32"></label><button>Save name</button></form>
 <h2>Wi-Fi</h2>{}

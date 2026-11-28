@@ -2,17 +2,11 @@
 
 This build targets the ESP32 revision 3 hardware with 4 MB of flash. Its application uses `esp-hal` for GPIO and SPI DMA, `esp-radio` for Wi-Fi, Embassy for TCP/IP, and `esp-storage` for flash. The application and HTTP handlers are Rust with no ESP-IDF application runtime. Espressif's Wi-Fi radio libraries, chip ROM, and second-stage bootloader are vendor components. The embedded web pages use HTML forms and CSS.
 
-The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 mA current limit. The output uses 800 kbit/s timing and 32-bit GRBW byte order (green, red, blue, white). The web page controls a single solid RGBW strip. WLED Dual is the default white-channel behavior. Alexa discovery preserves the original MAC-based identity. Settings lets you change the name Alexa sees, view uptime and the current IP, try a new Wi-Fi network, and upload firmware. The controller tries a new network for up to 40 seconds before reconnecting to the previous Wi-Fi.
+The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 mA current limit. The output uses 800 kbit/s timing and 32-bit GRBW byte order (green, red, blue, white). The web page controls a single solid RGBW strip and uses the same WLED Dual white-channel behavior. Alexa discovery preserves the original MAC-based identity. Settings lets you change the name Alexa sees, view uptime and the current IP, try a new Wi-Fi network, and upload firmware. The controller tries a new network for up to 40 seconds before reconnecting to the previous Wi-Fi.
 
 Set the number of connected pixels in **Settings → LED strip**. The controller keeps your existing count of 270 by default and accepts 1–600 pixels. The same section lets you set the estimated current limit from 1 to 4,000 mA. Both settings take effect immediately and survive reboots. When the limit is below estimated idle draw, the LEDs go dark and the controller still reports idle draw.
 
 Power and color changes take five seconds and sweep from both physical ends of the strip toward the center. Brightness-only changes apply immediately.
-
-## SK6812 color correction
-
-In **Settings → LED strip**, enter the rated **SK6812 white LED temperature (K)** and save. This is the fixed temperature of the strip's white emitter. Use the rating on the strip or product listing. If the listing only names a white type, try **3000 K** for warm white, **4000 K** for neutral white, or **6500 K** for cool white. The field accepts **2400–10000 K**. Clear it to return to WLED Dual. [SK6812 RGBW datasheet](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf)
-
-With correction enabled, the firmware uses the SK6812's typical RGB emitter characteristics to adjust the red and green mix in colors such as yellow and orange. The automatic white mix uses the configured white temperature, and Alexa color-temperature commands use it when mixing RGB and white. When you change RGB on the Light page, automatic white starts fresh unless you also edit the White slider. Test yellow and orange with White at zero. The correction is based on typical emitter values and CIE color data. Exact results depend on your strip and diffuser. [CIE observer data](https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer) · [sRGB reference](https://www.w3.org/Graphics/Color/srgb)
 
 ## Install and connect
 
