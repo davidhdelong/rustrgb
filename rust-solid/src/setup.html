@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WLED Solid Wi-Fi</title>
+<style>
+  :root { color-scheme: dark; font: 1rem system-ui, sans-serif; background: #121619; color: #edf1f2; }
+  main { margin: 10vh auto; width: min(26rem, 88vw); padding: 1.5rem; box-sizing: border-box; background: #20282d; border-radius: 1rem; }
+  label { display: block; margin-block: 1rem; }
+  input { display: block; font: inherit; margin-block: .25rem; width: 100%; box-sizing: border-box; padding: .45rem; }
+  button { background: #74e1bd; color: #142823; border: 0; border-radius: .45rem; font: inherit; font-weight: 600; padding: .55rem .8rem; }
+</style>
+<main>
+  <h1>WLED Solid Wi-Fi</h1>
+  <form>
+    <label>Network name <input name="ssid" autocomplete="off" required maxlength="32"></label>
+    <label>Wi-Fi password <input name="password" type="password" autocomplete="off" required minlength="8" maxlength="64"></label>
+    <button>Save and restart</button>
+  </form>
+  <p role="status"></p>
+</main>
+<script>
+  const form = document.querySelector('form');
+  const button = document.querySelector('button');
+  const statusLine = document.querySelector('[role=status]');
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    button.disabled = true;
+    try {
+      const response = await fetch('/wifi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.fromEntries(new FormData(form)))
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error);
+      form.reset();
+      statusLine.textContent = 'Rejoin your home Wi-Fi. The controller will print its address on the serial console.';
+    } catch (error) {
+      statusLine.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+</script>
+</html>
