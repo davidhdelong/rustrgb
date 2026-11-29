@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 #[cfg(test)]
 use crate::NAME;
+use crate::calibration::srgb_to_linear;
 use crate::light::{HueColor, Light, byte, power, rounded_byte};
 
 const DEVICE_TYPE: &str = "urn:schemas-upnp-org:device:Basic:1";
@@ -113,6 +114,7 @@ impl Bridge {
 
     fn light(&self, light: Light, name: &str) -> Value {
         let (mode, hue, sat, xy, ct) = match light.hue {
+            HueColor::Rgb => ("xy", 0, 0, rgb_xy(light.color), 284),
             HueColor::Temperature(ct) => ("ct", 0, 0, rgb_xy(light.color), ct),
             HueColor::Hs { hue, sat } => ("hs", hue, sat, rgb_xy(light.color), 284),
             HueColor::Xy(xy) => ("xy", 0, 0, xy, 284),
@@ -218,16 +220,7 @@ fn apply(body: &Map<String, Value>, mut light: Light) -> Result<Light, &'static 
     Ok(light)
 }
 
-fn srgb_to_linear(value: u8) -> f32 {
-    let value = f32::from(value) / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        power((value + 0.055) / 1.055, 2.4)
-    }
-}
-
-pub(crate) fn rgb_xy([r, g, b, w]: [u8; 4]) -> [f32; 2] {
+fn rgb_xy([r, g, b, w]: [u8; 4]) -> [f32; 2] {
     let [r, g, b] = [
         r.saturating_add(w),
         g.saturating_add(w),

@@ -38,6 +38,7 @@ use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
 mod animation;
+mod calibration;
 mod http_origin;
 mod hue;
 mod light;
@@ -214,6 +215,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut initial_light = Light::default();
     initial_light.set_led_count(settings.led_count);
     initial_light.set_current_limit_ma(settings.current_limit_ma);
+    initial_light.set_color_calibration(settings.color_calibration());
     let light = RefCell::new(initial_light);
     let displayed_current_ma = Cell::new(initial_light.frame_current_ma(0));
     let button = Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up));
@@ -268,6 +270,7 @@ async fn main(spawner: Spawner) -> ! {
             let mut sweep = Sweep::new();
             let mut displayed_count = initial_light.led_count();
             let mut commanded = initial_light;
+            let mut target = initial_light.wire_pixel().0;
             let mut next_frame = [[0; 4]; MAX_PIXELS];
             let mut retry_frame = false;
             let mut ticker = Ticker::every(Duration::from_millis(25));
@@ -288,14 +291,18 @@ async fn main(spawner: Spawner) -> ! {
                     let count = requested.led_count();
                     if count != commanded.led_count() || count != displayed_count {
                         sweep.cancel();
-                    } else if requested.visible_color_and_brightness()
-                        != commanded.visible_color_and_brightness()
+                    } else if requested != commanded
+                        && requested.visible_color_and_brightness()
+                            != commanded.visible_color_and_brightness()
                     {
                         sweep.start(&displayed[..count], now_ms);
                     }
-                    commanded = requested;
+                    if requested != commanded {
+                        commanded = requested;
+                        target = requested.wire_pixel().0;
+                    }
                     let pixels = &mut next_frame[..count];
-                    sweep.render(now_ms, requested.wire_pixel().0, pixels);
+                    sweep.render(now_ms, target, pixels);
                     let channels = cap_frame(pixels, requested.frame_channel_budget());
                     if count != displayed_count || pixels != &displayed[..count] {
                         // Include the old tail once so removed LEDs latch black.

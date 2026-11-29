@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::light::default_current_limit_ma;
 use crate::light::{MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
-use crate::{NAME, PIXELS};
+use crate::{NAME, PIXELS, calibration::ColorCalibration};
 
 #[cfg(target_os = "none")]
 pub type Store = SettingsStore<esp_storage::FlashStorage<'static>>;
@@ -52,6 +52,10 @@ pub struct Settings {
     pub led_count: usize,
     #[serde(default = "default_current_limit_ma")]
     pub current_limit_ma: u32,
+    #[serde(default)]
+    warm_color_calibration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color_calibration: Option<ColorCalibration>,
 }
 
 const fn default_led_count() -> usize {
@@ -67,11 +71,28 @@ impl Default for Settings {
             update_key: String::new(),
             led_count: default_led_count(),
             current_limit_ma: default_current_limit_ma(),
+            warm_color_calibration: false,
+            color_calibration: None,
         }
     }
 }
 
 impl Settings {
+    pub fn color_calibration(&self) -> ColorCalibration {
+        self.color_calibration
+            .unwrap_or(if self.warm_color_calibration {
+                ColorCalibration::MeasuredWarm
+            } else {
+                ColorCalibration::Off
+            })
+    }
+
+    pub fn set_color_calibration(&mut self, profile: ColorCalibration) {
+        self.color_calibration = Some(profile);
+        // Older firmware can still read this setting after a rollback.
+        self.warm_color_calibration = profile == ColorCalibration::MeasuredWarm;
+    }
+
     pub fn begin_wifi_trial(
         &mut self,
         save: impl FnOnce(&Self) -> Result<(), SaveError>,
@@ -306,6 +327,33 @@ mod tests {
         Credentials {
             ssid: ssid.into(),
             password: "test-password".into(),
+        }
+    }
+
+    #[test]
+    fn calibration_migrates_the_warm_toggle_and_persists_each_profile() {
+        let old = br#"{"wifi":null,"pending":null,"alexa_name":"Test","update_key":""}"#;
+        let defaults: Settings = serde_json::from_slice(old).unwrap();
+        assert_eq!(defaults.color_calibration(), ColorCalibration::Off);
+        let old_warm = br#"{"wifi":null,"pending":null,"alexa_name":"Test","update_key":"","warm_color_calibration":true}"#;
+        let mut settings: Settings = serde_json::from_slice(old_warm).unwrap();
+        assert_eq!(settings.color_calibration(), ColorCalibration::MeasuredWarm);
+
+        let (mut store, _) = SettingsStore::open(Flash::new());
+        for profile in [
+            ColorCalibration::MeasuredWarm,
+            ColorCalibration::FullRgb,
+            ColorCalibration::Off,
+        ] {
+            settings.set_color_calibration(profile);
+            store.save(&settings).unwrap();
+            let (reopened, saved) = SettingsStore::open(store.flash);
+            store = reopened;
+            assert_eq!(saved.color_calibration(), profile);
+            assert_eq!(
+                saved.warm_color_calibration,
+                profile == ColorCalibration::MeasuredWarm
+            );
         }
     }
 

@@ -6,6 +6,14 @@ The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 m
 
 Set the number of connected pixels in **Settings → LED strip**. The controller keeps your existing count of 270 by default and accepts 1–600 pixels. The same section lets you set the estimated current limit from 1 to 4,000 mA. Both settings take effect immediately and survive reboots. When the limit is below estimated idle draw, the LEDs go dark and the controller still reports idle draw.
 
+Choose a profile in **Settings → LED strip → Color calibration**.
+
+- **Off (WLED Dual)** uses the standard rendering.
+- **Measured yellow and orange** keeps the TV wall calibration. Pure yellow uses 30% less green before gamma correction, and orange retains the slight green boost measured at 50% brightness. It uses WLED Dual for automatic white.
+- **Full RGB (SK6812 datasheets)** maps sRGB and Hue xy colors to estimated SK6812 RGB drive using an RGB color matrix. It uses the RGB emitters for automatic color output. The White slider still controls the dedicated white emitter explicitly. This profile estimates typical emitters and can look different on different strips.
+
+The firmware preserves the existing calibration selection on upgrade and saves the new selection across reboots. The full RGB matrix uses wavelengths of 625, 523 and 468 nm and the average of the published luminous-intensity midpoints for each channel. The CIE observer data converts those values to XYZ, and the sRGB specification sets the target RGB primaries. [Normand SK6812 RGBW datasheet](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf) · [BTF-LIGHTING specifications](https://exhibitorsearch.messefrankfurt.com/images/original/document_downloads/10000016202601/508802/1769759081255_208731075.pdf) · [CIE observer data](https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer) · [sRGB reference](https://www.w3.org/Graphics/Color/srgb)
+
 Power, color, and brightness changes take five seconds and sweep from both physical ends of the strip toward the center.
 
 ## Install and connect

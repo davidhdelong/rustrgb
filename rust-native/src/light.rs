@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::PIXELS;
+use crate::{
+    PIXELS,
+    calibration::{self, ColorCalibration},
+};
 
 pub const DEFAULT_CURRENT_LIMIT_MA: u32 = 2_000;
 #[cfg(any(target_os = "none", test))]
@@ -22,6 +25,8 @@ pub struct Light {
     led_count: usize,
     #[serde(default = "default_current_limit_ma")]
     current_limit_ma: u32,
+    #[serde(default)]
+    color_calibration: ColorCalibration,
     pub hue: HueColor,
 }
 
@@ -33,6 +38,7 @@ pub struct LightControls {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HueColor {
+    Rgb,
     Temperature(u16),
     Hs { hue: u16, sat: u8 },
     Xy([f32; 2]),
@@ -48,6 +54,7 @@ impl Default for Light {
             segment_brightness: 255,
             led_count: PIXELS,
             current_limit_ma: default_current_limit_ma(),
+            color_calibration: ColorCalibration::Off,
             hue: HueColor::Temperature(284),
         }
     }
@@ -76,6 +83,18 @@ impl Light {
         self.led_count = count;
     }
 
+    pub(crate) fn set_color_calibration(&mut self, profile: ColorCalibration) {
+        self.color_calibration = profile;
+    }
+
+    fn output_color(self) -> [u8; 4] {
+        if self.color_calibration == ColorCalibration::MeasuredWarm {
+            calibrated_color(self.color)
+        } else {
+            self.color
+        }
+    }
+
     pub(crate) fn effective_on(self) -> bool {
         self.on && self.segment_on
     }
@@ -90,7 +109,7 @@ impl Light {
     #[cfg(any(target_os = "none", test))]
     pub(crate) fn visible_color_and_brightness(self) -> Option<([u8; 4], u32)> {
         self.effective_on()
-            .then_some((self.color, self.effective_brightness()))
+            .then(|| (self.output_pwm(), self.effective_brightness()))
     }
 
     fn effective_brightness(self) -> u32 {
@@ -152,7 +171,7 @@ impl Light {
         self.hue = if rgbw == [0, 0, 0, 255] {
             HueColor::Temperature(284)
         } else {
-            HueColor::Xy(crate::hue::rgb_xy(rgbw))
+            HueColor::Rgb
         };
         self.color = rgbw;
     }
@@ -238,18 +257,32 @@ impl Light {
         Ok(())
     }
 
+    fn output_pwm(self) -> [u8; 4] {
+        if self.color_calibration == ColorCalibration::FullRgb {
+            let [r, g, b, white] = self.color;
+            let [red, green, blue] = match self.hue {
+                HueColor::Xy(xy) => calibration::xy_pwm(xy),
+                _ => calibration::srgb_pwm([r, g, b]),
+            };
+            return [red, green, blue, gamma(white)];
+        }
+
+        let [red, green, blue, white] = self.output_color().map(gamma);
+        let white = if self.color[3] == 0 {
+            red.min(green).min(blue)
+        } else {
+            white
+        };
+        [red, green, blue, white]
+    }
+
     pub fn wire_pixel(self) -> ([u8; 4], u32) {
         let standby_ma = self.standby_ma();
         if !self.effective_on() {
             return ([0; 4], standby_ma);
         }
 
-        let [red, green, blue, white] = self.color.map(gamma);
-        let white = if self.color[3] == 0 {
-            red.min(green).min(blue)
-        } else {
-            white
-        };
+        let [red, green, blue, white] = self.output_pwm();
         let brightness = self.effective_brightness();
         let desired = [green, red, blue, white]
             .map(|channel| (u32::from(channel) * brightness + 32_512) / 65_025);
@@ -274,6 +307,32 @@ pub(crate) fn byte(value: &Value) -> Option<u8> {
     u8::try_from(value.as_u64()?).ok()
 }
 
+fn calibrated_color([red, green, blue, white]: [u8; 4]) -> [u8; 4] {
+    if red <= blue || green <= blue {
+        return [red, green, blue, white];
+    }
+
+    // Keep the measured orange correction and reduce green by 30% for pure yellow.
+    // Interpolate through those samples and fade the correction out toward green.
+    const ORANGE: f32 = 82.0 / 165.0;
+    const ORANGE_ADJUSTMENT: f32 = 6.0 / 165.0;
+    const YELLOW_ADJUSTMENT: f32 = -0.30;
+    let red_chroma = f32::from(red - blue);
+    let hue = f32::from(green - blue) / red_chroma;
+    let adjustment = if hue <= ORANGE {
+        ORANGE_ADJUSTMENT * hue / ORANGE
+    } else if hue <= 1.0 {
+        ORANGE_ADJUSTMENT
+            + (YELLOW_ADJUSTMENT - ORANGE_ADJUSTMENT) * (hue - ORANGE) / (1.0 - ORANGE)
+    } else if hue < 1.5 {
+        YELLOW_ADJUSTMENT * (1.5 - hue) / 0.5
+    } else {
+        0.0
+    };
+    let green = rounded_byte((f32::from(green) + adjustment * red_chroma).max(f32::from(blue)));
+    [red, green, blue, white]
+}
+
 fn gamma(value: u8) -> u8 {
     rounded_byte(255.0 * power(f32::from(value) / 255.0, 2.2))
 }
@@ -295,6 +354,59 @@ pub(crate) fn power(base: f32, exponent: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_calibration_maps_led_output_without_changing_reported_rgbw() {
+        let mut light = Light::default();
+        light.set_led_count(1);
+        light.set_color_calibration(ColorCalibration::FullRgb);
+        light
+            .update_wled(&json!({"on":true, "bri":255, "seg":{"col":[[255,255,0,80]]}}))
+            .unwrap();
+        assert_eq!(light.wire_pixel().0, [176, 244, 7, 20]);
+        assert_eq!(light.wled()["seg"][0]["col"][0], json!([255, 255, 0, 80]));
+
+        light
+            .update_wled(&json!({"seg":{"col":[[0,0,0,255]]}}))
+            .unwrap();
+        assert_eq!(light.wire_pixel().0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn warm_calibration_reduces_yellow_green_by_thirty_percent_and_keeps_measured_orange() {
+        let mut light = Light::default();
+        let cases = [
+            ([165, 165, 0, 0], [165, 116, 0, 0]),
+            ([255, 255, 0, 0], [255, 179, 0, 0]),
+            ([165, 82, 0, 0], [165, 88, 0, 0]),
+        ];
+        for (requested, expected) in cases {
+            light.set_color_calibration(ColorCalibration::Off);
+            light
+                .update_wled(&json!({"on": true, "seg": {"col": [requested]}}))
+                .unwrap();
+            let before = light.visible_color_and_brightness();
+            assert_eq!(light.output_color(), requested);
+            light.set_color_calibration(ColorCalibration::MeasuredWarm);
+            assert_eq!(light.output_color(), expected);
+            assert_ne!(light.visible_color_and_brightness(), before);
+            assert_eq!(light.wled()["seg"][0]["col"][0], json!(requested));
+        }
+    }
+
+    #[test]
+    fn warm_calibration_preserves_white_and_colors_outside_the_warm_range() {
+        for color in [
+            [0, 0, 0, 255],
+            [120, 120, 120, 0],
+            [255, 0, 0, 20],
+            [30, 150, 20, 50],
+            [0, 120, 255, 0],
+        ] {
+            assert_eq!(calibrated_color(color), color);
+        }
+        assert_eq!(calibrated_color([165, 165, 0, 80]), [165, 116, 0, 80]);
+    }
 
     #[test]
     fn visible_brightness_tracks_global_and_segment_dimming() {

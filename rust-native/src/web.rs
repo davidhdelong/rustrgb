@@ -18,7 +18,9 @@ use httparse::{EMPTY_HEADER, Request};
 use serde_json::{Value, json};
 
 use crate::{
-    AP_IP, NAME, http_origin,
+    AP_IP, NAME,
+    calibration::ColorCalibration,
+    http_origin,
     hue::Bridge,
     light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
     ota_metadata::Confirmation,
@@ -450,6 +452,48 @@ async fn exchange(
                     )
                 }
             }
+            ("POST", "/settings/color-calibration") if !setup && form_request => {
+                let fields = form(data);
+                let mode = field(&fields, "color_calibration");
+                let mode = if mode.is_empty() {
+                    field(&fields, "warm_color_calibration")
+                } else {
+                    mode
+                };
+                let profile = match mode.as_str() {
+                    "0" => Some(ColorCalibration::Off),
+                    "1" => Some(ColorCalibration::MeasuredWarm),
+                    "2" => Some(ColorCalibration::FullRgb),
+                    _ => None,
+                };
+                if let Some(profile) = profile {
+                    let mut changed = settings.clone();
+                    changed.set_color_calibration(profile);
+                    let saved = if profile == settings.color_calibration() {
+                        Ok(())
+                    } else {
+                        store.save(&changed)
+                    };
+                    match saved {
+                        Ok(()) => {
+                            **settings = changed;
+                            light.borrow_mut().set_color_calibration(profile);
+                            html(
+                                200,
+                                settings_page(&settings, ip, "Color calibration saved."),
+                            )
+                        }
+                        Err(error) => {
+                            save_error_reply(error, "Could not save color calibration.", false)
+                        }
+                    }
+                } else {
+                    html(
+                        400,
+                        settings_page(&settings, ip, "Choose a color calibration profile."),
+                    )
+                }
+            }
             ("POST", "/light") if !setup && form_request => {
                 let values = form(data);
                 let shown = parse_controls(
@@ -504,7 +548,9 @@ async fn exchange(
                 json!({
                     "alexa_name": settings.alexa_name, "ssid":settings.wifi.as_ref().map(|w| &w.ssid),
                     "uptime":startup.elapsed().as_secs(), "ip":ip.to_string(), "wifi_status": wifi_status,
-                    "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma
+                    "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma,
+                    "warm_color_calibration":settings.color_calibration() == ColorCalibration::MeasuredWarm,
+                    "color_calibration":settings.color_calibration()
                 }),
             ),
             ("POST", "/json" | "/json/state")
@@ -734,6 +780,16 @@ fn controls(light: Light, message: &str) -> String {
 
 fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) -> String {
     let ssid = settings.wifi.as_ref().map_or("", |wifi| wifi.ssid.as_str());
+    let selected = |profile| {
+        if settings.color_calibration() == profile {
+            "selected"
+        } else {
+            ""
+        }
+    };
+    let off = selected(ColorCalibration::Off);
+    let measured = selected(ColorCalibration::MeasuredWarm);
+    let full = selected(ColorCalibration::FullRgb);
     page(
         &format!(
             r#"<iframe title="Controller uptime" src="/uptime"></iframe><p>IP address {ip}</p><p>{}</p>
@@ -743,6 +799,9 @@ fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) -> String {
 <form action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{}" required></label>
 <button>Save current limit</button></form>
+<form action="/settings/color-calibration" method="post"><label>Color calibration
+<select name="color_calibration"><option value="0" {off}>Off (WLED Dual)</option><option value="1" {measured}>Measured yellow and orange</option><option value="2" {full}>Full RGB (SK6812 datasheets)</option></select></label>
+<button>Save color calibration</button></form>
 <h2>Alexa</h2><form action="/settings/name" method="post"><label>Device name
 <input name="name" value="{}" required maxlength="32"></label><button>Save name</button></form>
 <h2>Wi-Fi</h2>{}
