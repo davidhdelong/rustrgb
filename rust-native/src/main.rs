@@ -286,9 +286,12 @@ async fn main(spawner: Spawner) -> ! {
                     let now_ms = frame_start.as_millis();
                     if count != commanded.led_count() || count != displayed_count {
                         sweep.cancel();
+                    } else if requested.effective_on() && !commanded.effective_on() {
+                        sweep.start_power_on(&displayed[..count], now_ms);
                     } else if requested != commanded
                         && requested.visible_color_and_brightness()
                             != commanded.visible_color_and_brightness()
+                        && !(requested.effective_on() && sweep.can_update_power_on_target(now_ms))
                     {
                         sweep.start(&displayed[..count], now_ms);
                     }

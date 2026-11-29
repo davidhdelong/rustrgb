@@ -6,7 +6,7 @@ The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 m
 
 Set the number of connected pixels in **Settings → LED strip**. The default is 270 and the supported range is 1–387 pixels. On upgrade, previously saved counts from 388 to 600 are capped at 387, and the startup frame turns off the remaining pixels. The same section lets you set the estimated current limit from 1 to 4,000 mA. Both settings take effect immediately and survive reboots. When the limit is below estimated idle draw, the LEDs go dark and the controller still reports idle draw.
 
-Power, color, and brightness changes take five seconds and sweep from both physical ends of the configured strip toward the center. The animation targets 60 FPS. The 387-pixel limit leaves about 1 ms per frame for processing after the SPI transfer.
+On power-on, a rainbow sweeps inward from both ends, a white burst travels from the center to the ends, and the strip fades into the selected color over five seconds. Power-off and ordinary color or brightness changes use a five-second inward sweep. All animations respect the current limit and target 60 FPS. The 387-pixel limit leaves about 1 ms per frame for processing after the SPI transfer.
 
 The Light page previews edits and sends them when you release a slider, choose a color, or toggle power. It refreshes from the controller so Alexa changes appear while the page is open. Ordinary settings save in place. Wi-Fi changes and firmware updates show their restart status on a separate page. With JavaScript disabled, the controls still work through the forms.
 

@@ -4,7 +4,12 @@ pub const DURATION_MS: u64 = 5_000;
 const FRAME_TARGET_US: u64 = 1_000_000u64.div_ceil(60);
 const FRAME_HEADROOM_US: u64 = 1_000;
 const BLEND_MS: u32 = 600;
+const SWEEP_TRAVEL_MS: u32 = DURATION_MS as u32 - BLEND_MS;
 const SCALE: u32 = 1_024;
+const RAINBOW_END_MS: u32 = 2_200;
+const RAINBOW_EDGE_MS: u32 = 420;
+const BURST_END_MS: u32 = 3_700;
+const BURST_EDGE_MS: u32 = 400;
 
 pub type Pixel = [u8; 4];
 
@@ -15,6 +20,7 @@ pub fn frame_interval_us(wire_time_us: u64) -> u64 {
 pub struct Sweep {
     from: [Pixel; MAX_PIXELS],
     started: Option<u64>,
+    power_on: bool,
     delays_ms: [u16; MAX_PIXELS.div_ceil(2)],
     max_distance: usize,
 }
@@ -24,6 +30,7 @@ impl Sweep {
         Self {
             from: [[0; 4]; MAX_PIXELS],
             started: None,
+            power_on: false,
             delays_ms: [0; MAX_PIXELS.div_ceil(2)],
             max_distance: 0,
         }
@@ -36,13 +43,25 @@ impl Sweep {
             self.max_distance = max_distance;
             if max_distance > 0 {
                 // The two halves share the same delays, measured from the nearest end.
-                let sweep_ms = DURATION_MS as u32 - BLEND_MS;
                 for (distance, delay) in self.delays_ms[..=max_distance].iter_mut().enumerate() {
-                    *delay = (distance as u32 * sweep_ms / max_distance as u32) as u16;
+                    *delay = (distance as u32 * SWEEP_TRAVEL_MS / max_distance as u32) as u16;
                 }
             }
         }
         self.started = Some(now_ms);
+        self.power_on = false;
+    }
+
+    pub fn start_power_on(&mut self, displayed: &[Pixel], now_ms: u64) {
+        self.start(displayed, now_ms);
+        self.power_on = true;
+    }
+
+    pub fn can_update_power_on_target(&self, now_ms: u64) -> bool {
+        self.power_on
+            && self
+                .started
+                .is_some_and(|start| now_ms.saturating_sub(start) <= u64::from(BURST_END_MS))
     }
 
     pub fn cancel(&mut self) {
@@ -62,6 +81,10 @@ impl Sweep {
         };
 
         let elapsed = elapsed as u32;
+        if self.power_on {
+            self.render_power_on(elapsed, target, pixels);
+            return;
+        }
         let last = pixels.len().saturating_sub(1);
         for (index, pixel) in pixels.iter_mut().enumerate() {
             let blend = if self.max_distance == 0 {
@@ -73,13 +96,64 @@ impl Sweep {
                     BLEND_MS,
                 )
             };
-            *pixel = core::array::from_fn(|channel| {
-                let from = u32::from(self.from[index][channel]);
-                let to = u32::from(target[channel]);
-                ((from * (SCALE - blend) + to * blend) / SCALE) as u8
-            });
+            *pixel = blend_pixel(self.from[index], target, blend);
         }
     }
+
+    fn render_power_on(&self, elapsed: u32, target: Pixel, pixels: &mut [Pixel]) {
+        const WHITE: Pixel = [0, 0, 0, 255];
+        if elapsed >= BURST_END_MS {
+            let blend = smooth_blend(elapsed - BURST_END_MS, DURATION_MS as u32 - BURST_END_MS);
+            pixels.fill(blend_pixel(WHITE, target, blend));
+            return;
+        }
+
+        let last = pixels.len().saturating_sub(1);
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let distance = index.min(last - index);
+            let position = u32::from(self.delays_ms[distance]);
+            let rainbow = rainbow_pixel(position);
+            if elapsed < RAINBOW_END_MS {
+                let start = position * (RAINBOW_END_MS - RAINBOW_EDGE_MS) / SWEEP_TRAVEL_MS;
+                let blend = smooth_blend(elapsed.saturating_sub(start), RAINBOW_EDGE_MS);
+                *pixel = blend_pixel(self.from[index], rainbow, blend);
+            } else {
+                let from_center = if self.max_distance == 0 {
+                    0
+                } else {
+                    SWEEP_TRAVEL_MS - position
+                };
+                let travel_ms = BURST_END_MS - RAINBOW_END_MS - BURST_EDGE_MS;
+                let start = RAINBOW_END_MS + from_center * travel_ms / SWEEP_TRAVEL_MS;
+                let blend = smooth_blend(elapsed.saturating_sub(start), BURST_EDGE_MS);
+                *pixel = blend_pixel(rainbow, WHITE, blend);
+            }
+        }
+    }
+}
+
+fn rainbow_pixel(position: u32) -> Pixel {
+    // The output buffer is in GRBW order.
+    const COLORS: [Pixel; 7] = [
+        [0, 165, 0, 0],
+        [45, 165, 0, 0],
+        [145, 150, 0, 0],
+        [165, 0, 0, 0],
+        [125, 0, 145, 0],
+        [0, 0, 175, 0],
+        [0, 120, 175, 0],
+    ];
+    let phase = position * (COLORS.len() - 1) as u32 * SCALE / SWEEP_TRAVEL_MS;
+    let band = (phase as usize / SCALE as usize).min(COLORS.len() - 2);
+    blend_pixel(COLORS[band], COLORS[band + 1], phase - band as u32 * SCALE)
+}
+
+fn blend_pixel(from: Pixel, to: Pixel, blend: u32) -> Pixel {
+    core::array::from_fn(|channel| {
+        let from = u32::from(from[channel]);
+        let to = u32::from(to[channel]);
+        ((from * (SCALE - blend) + to * blend) / SCALE) as u8
+    })
 }
 
 fn smooth_blend(elapsed: u32, duration: u32) -> u32 {
@@ -117,6 +191,71 @@ mod tests {
         assert_eq!(frame_interval_us(15_640), 16_667); // 387 pixels
         assert_eq!(frame_interval_us(15_680), 16_680); // 388 pixels
         assert_eq!(frame_interval_us(24_160), 25_160); // 600 pixels on the startup clear
+    }
+
+    #[test]
+    fn power_on_brings_color_in_and_white_out_before_fading_to_the_target() {
+        let white = [0, 0, 0, 255];
+        let target = [32, 0, 175, 20];
+        let mut sweep = Sweep::new();
+        for count in [5, 6] {
+            let mut frame = [[0; 4]; 6];
+            let frame = &mut frame[..count];
+            let first_center = (count - 1) / 2;
+            let last_center = count / 2;
+            sweep.start_power_on(frame, 0);
+
+            sweep.render(500, target, frame);
+            assert_ne!(frame[0], [0; 4]);
+            assert_eq!(frame[0], frame[count - 1]);
+            assert!(
+                frame[first_center..=last_center]
+                    .iter()
+                    .all(|pixel| *pixel == [0; 4])
+            );
+
+            sweep.render(u64::from(RAINBOW_END_MS), target, frame);
+            let full_rainbow = frame.to_vec();
+            assert_ne!(frame[0], frame[first_center]);
+            assert!(frame.iter().all(|pixel| *pixel != [0; 4] && pixel[3] == 0));
+
+            sweep.render(u64::from(RAINBOW_END_MS + BURST_EDGE_MS), target, frame);
+            assert!(
+                frame[first_center..=last_center]
+                    .iter()
+                    .all(|pixel| *pixel == white)
+            );
+            assert_eq!(frame[0], full_rainbow[0]);
+            assert_eq!(frame[count - 1], full_rainbow[count - 1]);
+
+            sweep.render(u64::from(BURST_END_MS), target, frame);
+            assert!(frame.iter().all(|pixel| *pixel == white));
+            sweep.render(4_350, target, frame);
+            assert_eq!(frame[0], [16, 0, 87, 137]);
+            assert!(frame.iter().all(|pixel| *pixel == frame[0]));
+            sweep.render(DURATION_MS, target, frame);
+            assert!(frame.iter().all(|pixel| *pixel == target));
+            assert!(!sweep.is_active());
+        }
+    }
+
+    #[test]
+    fn power_on_supports_short_strips_and_can_be_interrupted_without_jumping() {
+        let mut sweep = Sweep::new();
+        let mut frame = [[1, 2, 3, 4]; 2];
+        sweep.start_power_on(&frame, 100);
+        sweep.render(100, [0; 4], &mut frame);
+        assert_eq!(frame, [[1, 2, 3, 4]; 2]);
+        assert!(sweep.can_update_power_on_target(3_800));
+        assert!(!sweep.can_update_power_on_target(3_801));
+        sweep.render(2_700, [0; 4], &mut frame);
+        assert_eq!(frame, [[0, 0, 0, 255]; 2]);
+        let displayed = frame;
+        sweep.start(&displayed, 2_700);
+        sweep.render(2_700, [0; 4], &mut frame);
+        assert_eq!(frame, displayed);
+        sweep.render(7_700, [0; 4], &mut frame);
+        assert_eq!(frame, [[0; 4]; 2]);
     }
 
     #[test]
