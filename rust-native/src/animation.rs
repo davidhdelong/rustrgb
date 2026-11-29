@@ -1,7 +1,7 @@
 use crate::light::MAX_PIXELS;
 
 pub const DURATION_MS: u64 = 5_000;
-const BLEND_MS: u64 = 600;
+const BLEND_MS: u32 = 600;
 const SCALE: u32 = 1_024;
 
 pub type Pixel = [u8; 4];
@@ -9,6 +9,8 @@ pub type Pixel = [u8; 4];
 pub struct Sweep {
     from: [Pixel; MAX_PIXELS],
     started: Option<u64>,
+    delays_ms: [u16; MAX_PIXELS.div_ceil(2)],
+    max_distance: usize,
 }
 
 impl Sweep {
@@ -16,11 +18,24 @@ impl Sweep {
         Self {
             from: [[0; 4]; MAX_PIXELS],
             started: None,
+            delays_ms: [0; MAX_PIXELS.div_ceil(2)],
+            max_distance: 0,
         }
     }
 
     pub fn start(&mut self, displayed: &[Pixel], now_ms: u64) {
         self.from[..displayed.len()].copy_from_slice(displayed);
+        let max_distance = displayed.len().saturating_sub(1) / 2;
+        if max_distance != self.max_distance {
+            self.max_distance = max_distance;
+            if max_distance > 0 {
+                // The two halves share the same delays, measured from the nearest end.
+                let sweep_ms = DURATION_MS as u32 - BLEND_MS;
+                for (distance, delay) in self.delays_ms[..=max_distance].iter_mut().enumerate() {
+                    *delay = (distance as u32 * sweep_ms / max_distance as u32) as u16;
+                }
+            }
+        }
         self.started = Some(now_ms);
     }
 
@@ -40,15 +55,17 @@ impl Sweep {
             return;
         };
 
-        let last = pixels.len() - 1;
-        let max_distance = last as u64 / 2;
+        let elapsed = elapsed as u32;
+        let last = pixels.len().saturating_sub(1);
         for (index, pixel) in pixels.iter_mut().enumerate() {
-            let blend = if max_distance == 0 {
-                smooth_blend(elapsed, DURATION_MS)
+            let blend = if self.max_distance == 0 {
+                smooth_blend(elapsed, DURATION_MS as u32)
             } else {
-                let distance = index.min(last - index) as u64;
-                let start = distance * (DURATION_MS - BLEND_MS) / max_distance;
-                smooth_blend(elapsed.saturating_sub(start), BLEND_MS)
+                let distance = index.min(last - index);
+                smooth_blend(
+                    elapsed.saturating_sub(u32::from(self.delays_ms[distance])),
+                    BLEND_MS,
+                )
             };
             *pixel = core::array::from_fn(|channel| {
                 let from = u32::from(self.from[index][channel]);
@@ -59,8 +76,8 @@ impl Sweep {
     }
 }
 
-fn smooth_blend(elapsed: u64, duration: u64) -> u32 {
-    let t = (elapsed.min(duration) * u64::from(SCALE) / duration) as u32;
+fn smooth_blend(elapsed: u32, duration: u32) -> u32 {
+    let t = elapsed.min(duration) * SCALE / duration;
     t * t * (3 * SCALE - 2 * t) / (SCALE * SCALE)
 }
 
@@ -166,6 +183,45 @@ mod tests {
         assert_eq!(frame, [[100, 0, 0, 0]]);
         sweep.render(5_000, [200, 0, 0, 0], &mut frame);
         assert_eq!(frame, [[200, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn cached_delays_match_original_frames_for_all_strip_lengths() {
+        let from: [Pixel; MAX_PIXELS] =
+            core::array::from_fn(|index| [index as u8, 255, (index / 3) as u8, 0]);
+        let target = [251, 0, 17, 200];
+        let mut sweep = Sweep::new();
+        let mut frame = [[0; 4]; MAX_PIXELS];
+
+        for count in (1..=MAX_PIXELS).rev() {
+            let last = count - 1;
+            let max_distance = (last / 2) as u64;
+            sweep.start(&from[..count], 100);
+            for elapsed in (0..=DURATION_MS).step_by(25) {
+                sweep.render(100 + elapsed, target, &mut frame[..count]);
+                for (index, &pixel) in frame[..count].iter().enumerate() {
+                    let (local_elapsed, duration) = if max_distance == 0 {
+                        (elapsed, DURATION_MS)
+                    } else {
+                        let distance = index.min(last - index) as u64;
+                        let delay = distance * (DURATION_MS - u64::from(BLEND_MS)) / max_distance;
+                        (elapsed.saturating_sub(delay), u64::from(BLEND_MS))
+                    };
+                    let scale = u64::from(SCALE);
+                    let t = local_elapsed.min(duration) * scale / duration;
+                    let blend = t * t * (3 * scale - 2 * t) / (scale * scale);
+                    let expected = core::array::from_fn(|channel| {
+                        let from = u64::from(from[index][channel]);
+                        let to = u64::from(target[channel]);
+                        ((from * (scale - blend) + to * blend) / scale) as u8
+                    });
+                    assert_eq!(
+                        pixel, expected,
+                        "count {count}, elapsed {elapsed}, pixel {index}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
