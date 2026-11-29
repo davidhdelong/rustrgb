@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 
 #[cfg(test)]
 use crate::NAME;
-use crate::calibration::srgb_to_linear;
 use crate::light::{HueColor, Light, byte, power, rounded_byte};
+use crate::white_temperature::{kelvin_from_mired, mired_from_kelvin, temperature_xy};
 
 const DEVICE_TYPE: &str = "urn:schemas-upnp-org:device:Basic:1";
 const USERNAME: &str = "2BLEDHardQrI3WHYTHoMcXHgEspsM8ZZRpSKtBGr";
@@ -114,8 +114,22 @@ impl Bridge {
 
     fn light(&self, light: Light, name: &str) -> Value {
         let (mode, hue, sat, xy, ct) = match light.hue {
+            HueColor::Rgb if light.color == [0, 0, 0, 255] => {
+                let (xy, ct) = light.white_temperature_kelvin().map_or_else(
+                    || (rgb_xy(light.color), 284),
+                    |kelvin| (temperature_xy(kelvin), mired_from_kelvin(kelvin)),
+                );
+                ("ct", 0, 0, xy, ct)
+            }
             HueColor::Rgb => ("xy", 0, 0, rgb_xy(light.color), 284),
-            HueColor::Temperature(ct) => ("ct", 0, 0, rgb_xy(light.color), ct),
+            HueColor::Temperature(ct) => {
+                let xy = if light.white_temperature_kelvin().is_some() {
+                    temperature_xy(kelvin_from_mired(ct))
+                } else {
+                    rgb_xy(light.color)
+                };
+                ("ct", 0, 0, xy, ct)
+            }
             HueColor::Hs { hue, sat } => ("hs", hue, sat, rgb_xy(light.color), 284),
             HueColor::Xy(xy) => ("xy", 0, 0, xy, 284),
         };
@@ -220,6 +234,15 @@ fn apply(body: &Map<String, Value>, mut light: Light) -> Result<Light, &'static 
     Ok(light)
 }
 
+fn srgb_to_linear(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        power((value + 0.055) / 1.055, 2.4)
+    }
+}
+
 fn rgb_xy([r, g, b, w]: [u8; 4]) -> [f32; 2] {
     let [r, g, b] = [
         r.saturating_add(w),
@@ -299,6 +322,29 @@ fn temperature_rgbw(ct: u16) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alexa_can_use_the_configured_native_white_temperature() {
+        let bridge = Bridge::new([2, 0, 0, 0, 0, 1]);
+        let mut light = Light::default();
+        light.set_led_count(1);
+        light.set_white_temperature_kelvin(Some(4_000));
+        let path = "/api/client/lights/128";
+        assert_eq!(bridge.get_named(path, light, NAME)["state"]["ct"], 250);
+        bridge.update(
+            "/api/client/lights/128/state",
+            &json!({"on": true, "bri":254, "ct":250}),
+            &mut light,
+        );
+        assert_eq!(light.wire_pixel().0, [0, 0, 0, 255]);
+        bridge.update(
+            "/api/client/lights/128/state",
+            &json!({"ct":333}),
+            &mut light,
+        );
+        assert_ne!(light.wire_pixel().0[..3], [0; 3]);
+        assert_eq!(bridge.get_named(path, light, NAME)["state"]["ct"], 333);
+    }
 
     #[test]
     fn hue_can_turn_on_the_only_segment_after_wled_disabled_it() {
