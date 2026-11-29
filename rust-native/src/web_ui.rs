@@ -45,17 +45,34 @@ fn layout(view: View, body: &str) -> String {
             format!(
                 "<nav aria-label=\"Controller\"><a href=\"/\"{light}>Light</a><a href=\"/settings\"{settings}>Settings</a></nav>"
             ),
-            "<iframe title=\"Controller uptime\" src=\"/uptime\"></iframe>",
+            if matches!(view, View::Light | View::Settings) {
+                r#"<span class="live-uptime" hidden>Uptime <code></code></span><noscript><iframe title="Controller uptime" src="/uptime"></iframe></noscript>"#
+            } else {
+                r#"<iframe title="Controller uptime" src="/uptime"></iframe>"#
+            },
         )
     };
     let version = env!("CARGO_PKG_VERSION");
+    let script = if matches!(view, View::Light | View::Settings) {
+        format!(r#"<script src="/ui.js?v={version}" defer></script>"#)
+    } else {
+        String::new()
+    };
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{name}</title><link rel="stylesheet" href="/ui.css?v={version}"></head>
+<title>{name}</title><link rel="stylesheet" href="/ui.css?v={version}">{script}</head>
 <body><div class="shell"><header class="topbar">
 <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>{name}</span></a>{uptime}
 </header>{navigation}<main>{body}</main></div></body></html>"#
+    )
+}
+
+fn feedback(message: &str) -> String {
+    let hidden = if message.is_empty() { " hidden" } else { "" };
+    format!(
+        r#"<p class="notice" role="status" data-feedback{hidden}>{}</p>"#,
+        escape(message)
     )
 }
 
@@ -119,7 +136,9 @@ pub(crate) fn controls(light: Light, message: &str) -> String {
     let checked = if light.on { "checked" } else { "" };
     let on = u8::from(light.on);
     let brightness = light.brightness;
+    let brightness_percent = (u16::from(brightness) * 100 + 127) / 255;
     let color = format!("#{r:02X}{g:02X}{b:02X}");
+    let segment_on = light.segment_on();
     let state = if light.effective_on() { "On" } else { "Off" };
     let preview_color = if !light.effective_on() {
         "#252c3a"
@@ -128,24 +147,24 @@ pub(crate) fn controls(light: Light, message: &str) -> String {
     } else {
         color.as_str()
     };
-    let message = notice(message);
+    let message = feedback(message);
     layout(
         View::Light,
         &format!(
             r#"<div class="page-title"><h1>Lighting</h1></div>{message}
 <div class="light-grid">
-<section class="scene panel" aria-label="Current light state" style="--preview:{preview_color}">
-<div class="scene-header"><h2>Current light</h2><span class="state"><i aria-hidden="true"></i>{state}</span></div>
+<section class="scene panel" aria-label="Current light state" data-preview data-segment-on="{segment_on}" style="--preview:{preview_color}">
+<div class="scene-header"><h2>Current light</h2><span class="state"><i aria-hidden="true"></i><span data-power>{state}</span></span></div>
 <div class="scene-display" aria-hidden="true"><div class="screen"></div></div>
-<div class="scene-footer"><span class="swatch" style="--swatch:{color}" aria-hidden="true"></span><code>{color}</code><span class="muted">White {w}/255</span></div>
+<div class="scene-footer"><span class="swatch" data-swatch style="--swatch:{color}" aria-hidden="true"></span><code data-rgb>{color}</code><span class="muted" data-white>White {w}/255</span></div>
 </section>
-<form class="panel controls stack" method="post" action="/light">
+<form class="panel controls stack" data-light method="post" action="/light">
 <input type="hidden" name="shown_on" value="{on}">
 <input type="hidden" name="shown_brightness" value="{brightness}">
 <input type="hidden" name="shown_rgb" value="{color}">
 <input type="hidden" name="shown_white" value="{w}">
 <label class="inline-field"><span>Power</span><input class="switch" type="checkbox" name="on" value="1" {checked}></label>
-<label>Brightness<input type="range" name="brightness" min="1" max="255" value="{brightness}"></label>
+<label><span class="field-title">Brightness <span data-brightness aria-hidden="true">{brightness_percent}%</span></span><input type="range" name="brightness" min="1" max="255" value="{brightness}"></label>
 <label class="inline-field"><span>RGB color</span><input type="color" name="rgb" value="{color}"></label>
 <label>White channel<input type="range" name="white" min="0" max="255" value="{w}"></label>
 <button>Apply changes</button>
@@ -163,7 +182,7 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
     let current = settings.current_limit_ma;
     let alexa_name = escape(&settings.alexa_name);
     let wifi = wifi_form("Change network", ssid);
-    let message = notice(message);
+    let message = feedback(message);
     layout(
         View::Settings,
         &format!(
@@ -171,19 +190,19 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
 {message}<div class="settings-grid"><div class="settings-column">
 <section class="panel settings-card">
 <h2>LED strip</h2>
-<form class="setting-row" action="/settings/leds" method="post"><label>LED count
+<form class="setting-row" data-setting action="/settings/leds" method="post"><label>LED count
 <input type="number" name="led_count" min="1" max="{MAX_PIXELS}" step="1" value="{led_count}" required></label>
 <button class="secondary">Save LED count</button></form>
-<form class="setting-row" action="/settings/current-limit" method="post"><label>Current limit (mA)
+<form class="setting-row" data-setting action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{current}" required></label>
 <button class="secondary">Save current limit</button></form>
-<form class="stack" action="/settings/white-temperature" method="post"><label>White LED temperature (K)
+<form class="stack" data-setting action="/settings/white-temperature" method="post"><label>White LED temperature (K)
 <input type="number" name="white_temperature_kelvin" min="{MIN_WHITE_KELVIN}" max="{MAX_WHITE_KELVIN}" step="1" value="{temperature}" aria-describedby="white-temperature-help"></label>
 <p class="hint" id="white-temperature-help">Use the strip’s white LED rating for Alexa’s warm and cool white commands. Leave blank for the default mix.</p>
 <button class="secondary">Save white LED temperature</button></form>
 </section>
 <section class="panel settings-card">
-<h2>Alexa</h2><form class="stack" action="/settings/name" method="post"><label>Device name
+<h2>Alexa</h2><form class="stack" data-setting action="/settings/name" method="post"><label>Device name
 <input name="name" value="{alexa_name}" required maxlength="32"></label><button class="secondary">Save name</button></form>
 </section></div><div class="settings-column">
 <section class="panel settings-card">
@@ -193,7 +212,34 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
 <label>Update key<input type="password" name="key" required autocomplete="off"></label>
 <label>OTA firmware<input type="file" name="file" accept=".bin" required></label>
 <button class="secondary">Upload firmware</button></form>
-</section></div>"#
+</section></div></div>"#
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_page_supports_live_updates_and_regular_form_submission() {
+        let html = controls(Light::default(), "");
+        assert!(html.contains("/ui.js?v="));
+        assert!(html.contains("data-light method=\"post\" action=\"/light\""));
+        assert!(html.contains("name=\"shown_rgb\""));
+        assert!(html.contains("data-preview data-segment-on=\"true\""));
+        assert!(html.contains("data-feedback hidden"));
+    }
+
+    #[test]
+    fn settings_enable_live_saves_only_for_forms_that_keep_the_connection() {
+        let html = settings_page(&Settings::default(), Ipv4Addr::LOCALHOST, "Settings saved.");
+        assert_eq!(html.matches("data-setting action=").count(), 4);
+        assert!(!html.contains("data-setting action=\"/wifi\""));
+        assert!(!html.contains("data-setting action=\"/update\""));
+        assert!(html.contains("data-feedback>Settings saved."));
+        assert!(!setup_page("").contains("/ui.js"));
+        assert!(page("<unavailable>", false).contains("&lt;unavailable&gt;"));
+        assert!(uptime_page(3_600).contains("0d 01h 00m 00s"));
+    }
 }

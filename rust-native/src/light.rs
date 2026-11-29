@@ -89,6 +89,11 @@ impl Light {
         self.white_temperature_kelvin
     }
 
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn segment_on(self) -> bool {
+        self.segment_on
+    }
+
     pub(crate) fn effective_on(self) -> bool {
         self.on && self.segment_on
     }

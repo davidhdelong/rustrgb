@@ -310,6 +310,11 @@ async fn exchange(
         let form_request = content.starts_with("application/x-www-form-urlencoded") && origin_ok;
         match (method, path) {
             ("GET", "/ui.css") => (200, "text/css", Cow::Borrowed(include_str!("web.css"))),
+            ("GET", "/ui.js") => (
+                200,
+                "text/javascript",
+                Cow::Borrowed(include_str!("web.js")),
+            ),
             ("GET", "/" | "/settings") if setup => html(200, setup_page(wifi_status)),
             ("GET", "/") => html(200, controls(*light.borrow(), "")),
             ("GET", "/settings") => html(200, settings_page(&settings, ip, wifi_status)),
@@ -504,10 +509,18 @@ async fn exchange(
                     ["shown_on", "shown_brightness", "shown_rgb", "shown_white"],
                 );
                 let edited = parse_controls(&values, ["on", "brightness", "rgb", "white"]);
+                let wants_json = header("Accept") == Some("application/json");
                 match (shown, edited) {
                     (Some(shown), Some(edited)) => {
                         light.borrow_mut().apply_controls(shown, edited);
-                        html(200, controls(*light.borrow(), ""))
+                        if wants_json {
+                            json_reply(200, light.borrow().wled())
+                        } else {
+                            html(200, controls(*light.borrow(), ""))
+                        }
+                    }
+                    _ if wants_json => {
+                        json_reply(400, json!({"error":"Could not apply the light controls."}))
                     }
                     _ => html(
                         400,
@@ -624,7 +637,7 @@ async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    let cache_control = if mime == "text/css" {
+    let cache_control = if matches!(mime, "text/css" | "text/javascript") {
         "public, max-age=86400"
     } else {
         "no-store"

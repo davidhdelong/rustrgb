@@ -15,6 +15,8 @@ mod ota_metadata;
 #[path = "../../rust-native/src/settings.rs"]
 mod settings;
 
+#[path = "../../rust-native/src/web_ui.rs"]
+mod web_ui;
 #[path = "../../rust-native/src/white_temperature.rs"]
 mod white_temperature;
 
