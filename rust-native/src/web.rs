@@ -1,4 +1,5 @@
 use alloc::{
+    borrow::Cow,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -24,10 +25,11 @@ use crate::{
     ota_metadata::Confirmation,
     settings::{Credentials, SaveError, Settings, Store},
     update,
+    web_ui::{controls, page, settings_page, setup_page, uptime_page},
     white_temperature::{MAX_WHITE_KELVIN, MIN_WHITE_KELVIN, valid_white_kelvin},
 };
 
-type Reply = (u16, &'static str, String);
+type Reply = (u16, &'static str, Cow<'static, str>);
 
 pub struct Body<'a, 's> {
     socket: &'a mut TcpSocket<'s>,
@@ -307,17 +309,8 @@ async fn exchange(
         let content = header("Content-Type").unwrap_or_default();
         let form_request = content.starts_with("application/x-www-form-urlencoded") && origin_ok;
         match (method, path) {
-            ("GET", "/" | "/settings") if setup => html(
-                200,
-                page(
-                    &format!(
-                        "<h2>Wi-Fi setup</h2><p>Enter your 2.4 GHz home Wi-Fi.</p><p>{}</p>{}",
-                        escape(wifi_status),
-                        wifi_form("Connect", "")
-                    ),
-                    true,
-                ),
-            ),
+            ("GET", "/ui.css") => (200, "text/css", Cow::Borrowed(include_str!("web.css"))),
+            ("GET", "/" | "/settings") if setup => html(200, setup_page(wifi_status)),
             ("GET", "/") => html(200, controls(*light.borrow(), "")),
             ("GET", "/settings") => html(200, settings_page(&settings, ip, wifi_status)),
             ("POST", "/wifi") if form_request && shared.upload.try_lock().is_err() => {
@@ -525,13 +518,7 @@ async fn exchange(
                     ),
                 }
             }
-            ("GET", "/uptime") if !setup => html(
-                200,
-                format!(
-                    "<!doctype html><meta http-equiv='refresh' content='5'><style>:root{{color-scheme:dark;font:1rem system-ui;color:#edf1f2}}body{{margin:0}}</style>Uptime {}",
-                    uptime(startup.elapsed().as_secs()),
-                ),
-            ),
+            ("GET", "/uptime") if !setup => html(200, uptime_page(startup.elapsed().as_secs())),
             ("GET", "/json/state") if !setup => json_reply(200, light.borrow().wled()),
             ("GET", "/json/info") if !setup => json_reply(
                 200,
@@ -577,7 +564,9 @@ async fn exchange(
                     Err(_) => json_reply(400, json!({"error":"Invalid JSON"})),
                 }
             }
-            ("GET", "/description.xml") if !setup => (200, "text/xml", bridge.description(ip)),
+            ("GET", "/description.xml") if !setup => {
+                (200, "text/xml", bridge.description(ip).into())
+            }
             ("GET", path) if !setup && path.starts_with("/api/") => json_reply(
                 200,
                 bridge.get_named(path, *light.borrow(), &settings.alexa_name),
@@ -635,8 +624,13 @@ async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
+    let cache_control = if mime == "text/css" {
+        "public, max-age=86400"
+    } else {
+        "no-store"
+    };
     let headers = format!(
-        "HTTP/1.1 {code} {label}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {label}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\nConnection: close\r\n\r\n",
         output.len()
     );
     socket.write_all(headers.as_bytes()).await.map_err(|_| ())?;
@@ -712,120 +706,10 @@ fn parse_controls(
     })
 }
 
-fn escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn page(body: &str, setup: bool) -> String {
-    let name = escape(NAME);
-    let navigation = if setup {
-        ""
-    } else {
-        "<nav><a href='/'>Light</a><a href='/settings'>Settings</a></nav>"
-    };
-    format!(
-        r#"<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>{name}</title>
-<style>
-:root{{color-scheme:dark;font:1rem system-ui;background:#121619;color:#edf1f2}}
-main{{margin:5vh auto;max-width:27rem;width:90%;padding:1.5rem;box-sizing:border-box;background:#20282d;border-radius:1rem}}
-h1{{margin:0 0 1rem}} nav{{display:flex;gap:1rem;margin-bottom:1.2rem}}
-iframe{{display:block;border:0;width:100%;height:1.65rem}} a{{color:#74e1bd}} label{{display:block;margin:.8rem 0}} input{{accent-color:#74e1bd}}
-input:not([type=checkbox], [type=hidden]){{display:block;width:100%;box-sizing:border-box;margin:.25rem 0}}
-button{{font:inherit;background:#74e1bd;color:#142823;border:0;border-radius:.4rem;padding:.5rem .8rem}}
-</style><main><h1>{name}</h1>{navigation}{body}</main></html>"#
-    )
-}
-
-fn uptime(seconds: u64) -> String {
-    format!(
-        "{}d {:02}h {:02}m {:02}s",
-        seconds / 86400,
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
-
-fn wifi_form(action: &str, ssid: &str) -> String {
-    format!(
-        r#"<form action="/wifi" method="post"><label>Network name <input name="ssid" value="{}" required maxlength="32"></label>
-<label>Wi-Fi password <input name="password" type="password" required minlength="8" maxlength="64"></label>
-<button>{action}</button></form>"#,
-        escape(ssid)
-    )
-}
-
-fn controls(light: Light, message: &str) -> String {
-    let [r, g, b, w] = light.color;
-    let checked = if light.on { "checked" } else { "" };
-    let on = u8::from(light.on);
-    let brightness = light.brightness;
-    let message = if message.is_empty() {
-        String::new()
-    } else {
-        format!("<p>{}</p>", escape(message))
-    };
-    page(
-        &format!(
-            r##"<iframe title="Controller uptime" src="/uptime"></iframe>{message}<form method="post" action="/light">
-<input type="hidden" name="shown_on" value="{on}">
-<input type="hidden" name="shown_brightness" value="{brightness}">
-<input type="hidden" name="shown_rgb" value="#{r:02x}{g:02x}{b:02x}">
-<input type="hidden" name="shown_white" value="{w}">
-<label>Power <input type="checkbox" name="on" value="1" {checked}></label>
-<label>Brightness <input type="range" name="brightness" min="1" max="255" value="{brightness}"></label>
-<label>Color <input type="color" name="rgb" value="#{r:02x}{g:02x}{b:02x}"></label>
-<label>White <input type="range" name="white" min="0" max="255" value="{w}"></label>
-<button>Apply</button></form>"##
-        ),
-        false,
-    )
-}
-
-fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) -> String {
-    let ssid = settings.wifi.as_ref().map_or("", |wifi| wifi.ssid.as_str());
-    let temperature = settings
-        .white_temperature_kelvin
-        .map_or_else(String::new, |kelvin| kelvin.to_string());
-    page(
-        &format!(
-            r#"<iframe title="Controller uptime" src="/uptime"></iframe><p>IP address {ip}</p><p>{}</p>
-<h2>LED strip</h2><form action="/settings/leds" method="post"><label>LED count
-<input type="number" name="led_count" min="1" max="{MAX_PIXELS}" step="1" value="{}" required></label>
-<button>Save LED count</button></form>
-<form action="/settings/current-limit" method="post"><label>Current limit (mA)
-<input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{}" required></label>
-<button>Save current limit</button></form>
-<form action="/settings/white-temperature" method="post"><label>White LED temperature (K)
-<input type="number" name="white_temperature_kelvin" min="{MIN_WHITE_KELVIN}" max="{MAX_WHITE_KELVIN}" step="1" value="{temperature}" aria-describedby="white-temperature-help"></label>
-<p id="white-temperature-help">Enter your strip's white LED rating for Alexa warm and cool white commands. Leave blank to use the default white mix.</p>
-<button>Save white LED temperature</button></form>
-<h2>Alexa</h2><form action="/settings/name" method="post"><label>Device name
-<input name="name" value="{}" required maxlength="32"></label><button>Save name</button></form>
-<h2>Wi-Fi</h2>{}
-<h2>Firmware update</h2><form action="/update" method="post" enctype="multipart/form-data">
-<label>Update key <input type="password" name="key" required autocomplete="off"></label>
-<label>OTA firmware <input type="file" name="file" accept=".bin" required></label>
-<button>Upload firmware</button></form>"#,
-            escape(message),
-            settings.led_count,
-            settings.current_limit_ma,
-            escape(&settings.alexa_name),
-            wifi_form("Change network", ssid)
-        ),
-        false,
-    )
-}
-
 fn html(code: u16, output: String) -> Reply {
-    (code, "text/html; charset=utf-8", output)
+    (code, "text/html; charset=utf-8", output.into())
 }
 
 fn json_reply(code: u16, output: Value) -> Reply {
-    (code, "application/json", output.to_string())
+    (code, "application/json", output.to_string().into())
 }

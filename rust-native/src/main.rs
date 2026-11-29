@@ -45,6 +45,7 @@ mod ota_metadata;
 mod settings;
 mod update;
 mod web;
+mod web_ui;
 mod white_temperature;
 
 use animation::{Pixel, Sweep, cap_frame};
