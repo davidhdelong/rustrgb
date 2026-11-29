@@ -18,14 +18,18 @@ use embassy_net::{
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use esp_backtrace as _;
 use esp_hal::{
+    Blocking,
     clock::CpuClock,
-    dma::{DmaRxBuf, DmaTxBuf},
+    dma::DmaTxBuf,
     efuse,
     gpio::{Input, InputConfig, Pull},
     interrupt::software::SoftwareInterruptControl,
     ram,
     rng::Rng,
-    spi::master::{Config as SpiConfig, Spi},
+    spi::{
+        Error as SpiError,
+        master::{Config as SpiConfig, Spi, SpiDma},
+    },
     time::Rate,
     timer::timg::TimerGroup,
 };
@@ -62,6 +66,8 @@ const AP_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 1);
 const BYTES_PER_PIXEL: usize = 16;
 const LATCH_BYTES: usize = 64;
 const FRAME_SIZE: usize = MAX_PIXELS * BYTES_PER_PIXEL + LATCH_BYTES;
+const LED_SPI_KHZ: u32 = 3_200;
+const LED_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 const SSDP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
 
@@ -78,24 +84,16 @@ async fn main(spawner: Spawner) -> ! {
     let startup = Instant::now();
 
     // SPI DMA supplies the entire GRBW waveform on GPIO 16 without ISR refills.
-    let (rx, rd, tx, td) = esp_hal::dma_buffers!(4, FRAME_SIZE);
-    let mut spi = Spi::new(
+    let tx = esp_hal::dma_tx_buffer!(FRAME_SIZE).unwrap();
+    let spi = Spi::new(
         p.SPI2,
-        SpiConfig::default().with_frequency(Rate::from_khz(3200)),
+        SpiConfig::default().with_frequency(Rate::from_khz(LED_SPI_KHZ)),
     )
     .unwrap()
     .with_mosi(p.GPIO16)
-    .with_dma(p.DMA_SPI2)
-    .with_buffers(
-        DmaRxBuf::new(rd, rx).unwrap(),
-        DmaTxBuf::new(td, tx).unwrap(),
-    );
-    let mut frame = [0; FRAME_SIZE];
+    .with_dma(p.DMA_SPI2);
+    let output = (spi, tx);
     let mut displayed = [[0; 4]; MAX_PIXELS];
-    // Clear pixels that may still be lit if the controller reset while saving a shorter count.
-    spi.write(fill_frame(&mut frame, &displayed, MAX_PIXELS))
-        .unwrap();
-    let mut spi = spi.into_async();
 
     let (mut store, mut settings) = Store::open(FlashStorage::new(p.FLASH));
     let rng = Rng::new();
@@ -262,11 +260,13 @@ async fn main(spawner: Spawner) -> ! {
         ),
         async {
             let mut sweep = Sweep::new();
-            let mut displayed_count = initial_light.led_count();
+            // Clear the full strip on the first write, including pixels left lit before a reset.
+            let mut displayed_count = MAX_PIXELS;
             let mut commanded = initial_light;
             let mut target = initial_light.wire_pixel().0;
             let mut next_frame = [[0; 4]; MAX_PIXELS];
-            let mut retry_frame = false;
+            let mut retry_frame = true;
+            let mut output = output;
             let mut ticker = Ticker::every(Duration::from_millis(25));
             loop {
                 if button.is_low() {
@@ -298,17 +298,24 @@ async fn main(spawner: Spawner) -> ! {
                     let pixels = &mut next_frame[..count];
                     sweep.render(now_ms, target, pixels);
                     let channels = cap_frame(pixels, requested.frame_channel_budget());
-                    if count != displayed_count || pixels != &displayed[..count] {
+                    if retry_frame || count != displayed_count || pixels != &displayed[..count] {
                         // Include the old tail once so removed LEDs latch black.
-                        let data = fill_frame(&mut frame, pixels, displayed_count);
-                        retry_frame = spi.write_async(data).await.is_err();
-                        if !retry_frame {
-                            displayed[..count].copy_from_slice(pixels);
-                            displayed_count = count;
-                            displayed_current_ma.set(requested.frame_current_ma(channels));
+                        let (returned, result) = send_frame(output, pixels, displayed_count).await;
+                        output = returned;
+                        match result {
+                            Ok(()) => {
+                                retry_frame = false;
+                                displayed[..count].copy_from_slice(pixels);
+                                displayed_count = count;
+                                displayed_current_ma.set(requested.frame_current_ma(channels));
+                            }
+                            Err(error) => {
+                                if !retry_frame {
+                                    println!("Could not start LED DMA transfer: {error:?}");
+                                }
+                                retry_frame = true;
+                            }
                         }
-                    } else {
-                        retry_frame = false;
                     }
                 }
                 ticker.next().await;
@@ -348,11 +355,37 @@ async fn recover_without_wifi(
     }
 }
 
-fn fill_frame<'a>(
-    frame: &'a mut [u8; FRAME_SIZE],
+type StripOutput<'a> = (SpiDma<'a, Blocking>, DmaTxBuf);
+
+async fn send_frame<'a>(
+    (spi, mut tx): StripOutput<'a>,
     pixels: &[Pixel],
     previous_count: usize,
-) -> &'a [u8] {
+) -> (StripOutput<'a>, Result<(), SpiError>) {
+    let bytes = fill_frame(tx.as_mut_slice(), pixels, previous_count);
+    tx.set_length(bytes);
+    let transfer = match spi.write(bytes, tx) {
+        Ok(transfer) => transfer,
+        Err((error, spi, tx)) => return ((spi, tx), Err(error)),
+    };
+
+    // Let DMA run without waiting for a completion interrupt. Check the SPI hardware
+    // after the expected wire time and keep the transfer owned until it completes.
+    let deadline = Instant::now() + LED_FRAME_TIMEOUT;
+    Timer::after_micros((bytes as u64 * 8_000).div_ceil(u64::from(LED_SPI_KHZ))).await;
+    while !transfer.is_done() {
+        if Instant::now() >= deadline {
+            println!("LED DMA transfer did not complete; restarting");
+            // Reset while the transfer still owns the DMA buffer. Dropping a stuck
+            // transfer would make the driver block while it waits for SPI to go idle.
+            esp_hal::system::software_reset();
+        }
+        Timer::after_micros(250).await;
+    }
+    (transfer.wait(), Ok(()))
+}
+
+fn fill_frame(frame: &mut [u8], pixels: &[Pixel], previous_count: usize) -> usize {
     // Four SPI clocks per LED bit: 0 = 0.3125 us high, 1 = 0.625 us high.
     const SYMBOLS: [u8; 4] = [0x88, 0x8c, 0xc8, 0xcc];
     let active_end = pixels.len() * BYTES_PER_PIXEL;
@@ -370,7 +403,7 @@ fn fill_frame<'a>(
     frame[active_end..data_end].fill(0x88);
     let end = data_end + LATCH_BYTES;
     frame[data_end..end].fill(0); // 160 µs reset and latch.
-    &frame[..end]
+    end
 }
 
 fn station(credentials: &Credentials) -> Config {
