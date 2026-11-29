@@ -23,7 +23,7 @@ use crate::{
     animation::uses_80_fps,
     http_origin,
     hue::Bridge,
-    light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
+    light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXEL_CURRENT_MA, MAX_PIXELS},
     settings::{Credentials, SaveError, Settings, Store},
     update,
     web_ui::{controls, page, settings_page, setup_page, uptime_page},
@@ -436,15 +436,37 @@ async fn exchange(
                     )
                 }
             }
-            ("POST", "/settings/current-limit") if !setup && form_request => {
-                let limit = field(&form(data), "current_limit_ma")
+            ("POST", "/settings/current-limit" | "/settings/pixel-current")
+                if !setup && form_request =>
+            {
+                let total_limit = path == "/settings/current-limit";
+                let (name, label, maximum, saved_message) = if total_limit {
+                    (
+                        "current_limit_ma",
+                        "current limit",
+                        MAX_CURRENT_LIMIT_MA,
+                        "Current limit saved.",
+                    )
+                } else {
+                    (
+                        "pixel_current_ma",
+                        "full-output pixel current",
+                        MAX_PIXEL_CURRENT_MA,
+                        "Pixel current saved.",
+                    )
+                };
+                let current = field(&form(data), name)
                     .parse::<u32>()
                     .ok()
-                    .filter(|limit| (1..=MAX_CURRENT_LIMIT_MA).contains(limit));
-                if let Some(limit) = limit {
+                    .filter(|current| (1..=maximum).contains(current));
+                if let Some(current) = current {
                     let mut changed = settings.clone();
-                    changed.current_limit_ma = limit;
-                    let saved = if limit == settings.current_limit_ma {
+                    let previous = if total_limit {
+                        core::mem::replace(&mut changed.current_limit_ma, current)
+                    } else {
+                        core::mem::replace(&mut changed.pixel_current_ma, current)
+                    };
+                    let saved = if current == previous {
                         Ok(())
                     } else {
                         store.save(&changed)
@@ -452,11 +474,13 @@ async fn exchange(
                     match saved {
                         Ok(()) => {
                             **settings = changed;
-                            light.borrow_mut().set_current_limit_ma(limit);
-                            html(200, settings_page(&settings, ip, "Current limit saved."))
+                            let mut light = light.borrow_mut();
+                            light.set_current_limit_ma(settings.current_limit_ma);
+                            light.set_pixel_current_ma(settings.pixel_current_ma);
+                            html(200, settings_page(&settings, ip, saved_message))
                         }
                         Err(error) => {
-                            save_error_reply(error, "Could not save the current limit.", false)
+                            save_error_reply(error, &format!("Could not save the {label}."), false)
                         }
                     }
                 } else {
@@ -465,7 +489,7 @@ async fn exchange(
                         settings_page(
                             &settings,
                             ip,
-                            &format!("Enter a current limit from 1 to {MAX_CURRENT_LIMIT_MA} mA."),
+                            &format!("Enter a {label} from 1 to {maximum} mA."),
                         ),
                     )
                 }
@@ -582,6 +606,7 @@ async fn exchange(
                         "alexa_name": settings.alexa_name, "ssid":settings.wifi.as_ref().map(|w| &w.ssid),
                         "uptime":startup.elapsed().as_secs(), "ip":ip.to_string(), "wifi_status": wifi_status,
                         "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma,
+                        "pixel_current_ma":settings.pixel_current_ma,
                         "white_temperature_kelvin":settings.white_temperature_kelvin,
                         "animation_80_fps":settings.animation_80_fps,
                         "animation_target_fps":if fast { 80 } else { 60 },

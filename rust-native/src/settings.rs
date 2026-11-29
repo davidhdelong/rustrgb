@@ -5,8 +5,10 @@ use embedded_storage::nor_flash::NorFlash;
 
 use serde::{Deserialize, Serialize};
 
-use crate::light::default_current_limit_ma;
-use crate::light::{LEGACY_MAX_PIXELS, MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
+use crate::light::{
+    LEGACY_MAX_PIXELS, MAX_CURRENT_LIMIT_MA, MAX_PIXEL_CURRENT_MA, MAX_PIXELS,
+    default_current_limit_ma, default_pixel_current_ma,
+};
 use crate::{NAME, PIXELS, white_temperature::valid_white_kelvin};
 
 #[cfg(target_os = "none")]
@@ -52,6 +54,8 @@ pub struct Settings {
     pub led_count: usize,
     #[serde(default = "default_current_limit_ma")]
     pub current_limit_ma: u32,
+    #[serde(default = "default_pixel_current_ma")]
+    pub pixel_current_ma: u32,
     #[serde(default)]
     pub white_temperature_kelvin: Option<u16>,
     #[serde(default)]
@@ -71,6 +75,7 @@ impl Default for Settings {
             update_key: String::new(),
             led_count: default_led_count(),
             current_limit_ma: default_current_limit_ma(),
+            pixel_current_ma: default_pixel_current_ma(),
             white_temperature_kelvin: None,
             animation_80_fps: false,
         }
@@ -134,6 +139,9 @@ impl<F: NorFlash> SettingsStore<F> {
             };
             if !(1..=MAX_CURRENT_LIMIT_MA).contains(&settings.current_limit_ma) {
                 settings.current_limit_ma = default_current_limit_ma();
+            }
+            if !(1..=MAX_PIXEL_CURRENT_MA).contains(&settings.pixel_current_ma) {
+                settings.pixel_current_ma = default_pixel_current_ma();
             }
             settings.white_temperature_kelvin = settings
                 .white_temperature_kelvin
@@ -336,6 +344,7 @@ mod tests {
             update_key: "test-key".into(),
             led_count: 120,
             current_limit_ma: 1_000,
+            pixel_current_ma: 80,
             white_temperature_kelvin: Some(4_000),
             animation_80_fps: true,
         };
@@ -347,6 +356,7 @@ mod tests {
         assert_eq!(loaded.update_key, settings.update_key);
         assert_eq!(loaded.led_count, settings.led_count);
         assert_eq!(loaded.current_limit_ma, settings.current_limit_ma);
+        assert_eq!(loaded.pixel_current_ma, settings.pixel_current_ma);
         assert!(loaded.animation_80_fps);
         assert_eq!(
             loaded.white_temperature_kelvin,
@@ -409,6 +419,27 @@ mod tests {
             store.save(&settings).unwrap();
             let (reopened, reloaded) = SettingsStore::open(store.flash);
             assert_eq!(reloaded.animation_80_fps, enabled);
+            store = reopened;
+        }
+    }
+
+    #[test]
+    fn pixel_current_keeps_the_old_default_and_round_trips_valid_settings() {
+        let legacy = br#"{"wifi":null,"pending":null,"alexa_name":"Test","update_key":"","current_limit_ma":4000}"#;
+        let mut settings: Settings = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(settings.pixel_current_ma, 55);
+        let (mut store, _) = SettingsStore::open(Flash::new());
+        for (saved, expected) in [
+            (80, 80),
+            (MAX_PIXEL_CURRENT_MA, MAX_PIXEL_CURRENT_MA),
+            (0, 55),
+            (MAX_PIXEL_CURRENT_MA + 1, 55),
+        ] {
+            settings.pixel_current_ma = saved;
+            store.save(&settings).unwrap();
+            let (reopened, reloaded) = SettingsStore::open(store.flash);
+            assert_eq!(reloaded.pixel_current_ma, expected);
+            assert_eq!(reloaded.current_limit_ma, 4_000);
             store = reopened;
         }
     }

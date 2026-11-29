@@ -15,7 +15,9 @@ pub const MAX_PIXELS: usize = 387;
 #[cfg(any(target_os = "none", test))]
 pub const LEGACY_MAX_PIXELS: usize = 600;
 const CONTROLLER_MA: u32 = 120;
-const FULL_PIXEL_MA: u32 = 55;
+const DEFAULT_PIXEL_CURRENT_MA: u32 = 55;
+#[cfg(any(target_os = "none", test))]
+pub const MAX_PIXEL_CURRENT_MA: u32 = 1_000;
 const COLOR_UNITS_PER_PIXEL: u32 = 4 * 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -28,6 +30,8 @@ pub struct Light {
     led_count: usize,
     #[serde(default = "default_current_limit_ma")]
     current_limit_ma: u32,
+    #[serde(default = "default_pixel_current_ma")]
+    pixel_current_ma: u32,
     #[serde(default)]
     white_temperature_kelvin: Option<u16>,
     pub hue: HueColor,
@@ -57,6 +61,7 @@ impl Default for Light {
             segment_brightness: 255,
             led_count: PIXELS,
             current_limit_ma: default_current_limit_ma(),
+            pixel_current_ma: default_pixel_current_ma(),
             white_temperature_kelvin: None,
             hue: HueColor::Rgb,
         }
@@ -73,6 +78,12 @@ impl Light {
     pub fn set_current_limit_ma(&mut self, limit: u32) {
         assert!((1..=MAX_CURRENT_LIMIT_MA).contains(&limit));
         self.current_limit_ma = limit;
+    }
+
+    #[cfg(any(target_os = "none", test))]
+    pub fn set_pixel_current_ma(&mut self, current: u32) {
+        assert!((1..=MAX_PIXEL_CURRENT_MA).contains(&current));
+        self.pixel_current_ma = current;
     }
 
     #[cfg(any(target_os = "none", test))]
@@ -123,15 +134,17 @@ impl Light {
         u32::from(self.brightness) * u32::from(self.segment_brightness)
     }
 
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", test))]
     pub(crate) fn frame_channel_budget(self) -> u32 {
-        self.current_limit_ma.saturating_sub(self.standby_ma()) * COLOR_UNITS_PER_PIXEL
-            / FULL_PIXEL_MA
+        self.channel_budget_numerator() / self.pixel_current_ma
     }
 
-    #[cfg(target_os = "none")]
     pub(crate) fn frame_current_ma(self, channel_sum: u32) -> u32 {
-        self.standby_ma() + (channel_sum * FULL_PIXEL_MA).div_ceil(COLOR_UNITS_PER_PIXEL)
+        self.standby_ma() + (channel_sum * self.pixel_current_ma).div_ceil(COLOR_UNITS_PER_PIXEL)
+    }
+
+    fn channel_budget_numerator(self) -> u32 {
+        self.current_limit_ma.saturating_sub(self.standby_ma()) * COLOR_UNITS_PER_PIXEL
     }
 
     fn standby_ma(self) -> u32 {
@@ -301,20 +314,27 @@ impl Light {
 
         let desired = self.dimmed_pwm::<1>().map(u32::from);
         let sum: u32 = desired.iter().sum();
-        let coefficient = self.led_count as u32 * FULL_PIXEL_MA;
-        let budget = self.current_limit_ma.saturating_sub(standby_ma) * COLOR_UNITS_PER_PIXEL;
+        let coefficient = self.led_count as u32 * self.pixel_current_ma;
+        let budget = self.channel_budget_numerator();
         let output = if sum * coefficient > budget {
             desired.map(|channel| channel * budget / (sum * coefficient))
         } else {
             desired
         };
-        let used_ma = (output.iter().sum::<u32>() * coefficient).div_ceil(COLOR_UNITS_PER_PIXEL);
-        (output.map(|channel| channel as u8), standby_ma + used_ma)
+        let channel_sum = output.iter().sum::<u32>() * self.led_count as u32;
+        (
+            output.map(|channel| channel as u8),
+            self.frame_current_ma(channel_sum),
+        )
     }
 }
 
 pub(crate) const fn default_current_limit_ma() -> u32 {
     DEFAULT_CURRENT_LIMIT_MA
+}
+
+pub(crate) const fn default_pixel_current_ma() -> u32 {
+    DEFAULT_PIXEL_CURRENT_MA
 }
 
 pub(crate) fn byte(value: &Value) -> Option<u8> {
@@ -525,6 +545,41 @@ mod tests {
         assert!(pixel[0] > default_pixel[0] && (3_900..=4_000).contains(&draw));
         light.set_current_limit_ma(100);
         assert_eq!(light.wire_pixel(), ([0; 4], 390));
+    }
+
+    #[test]
+    fn pixel_current_updates_estimates_and_limits_in_both_rendering_modes() {
+        use crate::animation::{cap_frame, dither_frame};
+
+        let mut light = Light {
+            on: true,
+            brightness: 255,
+            color: [255; 4],
+            ..Light::default()
+        };
+        light.set_led_count(16);
+        assert_eq!(light.wire_pixel(), ([255; 4], 136 + 16 * 55));
+        light.set_pixel_current_ma(80);
+        assert_eq!(light.wire_pixel(), ([255; 4], 136 + 16 * 80));
+        assert_eq!(light.frame_current_ma(0), 136);
+
+        light.set_current_limit_ma(1_000);
+        let budget = light.frame_channel_budget();
+        assert_eq!(budget, (1_000 - 136) * COLOR_UNITS_PER_PIXEL / 80);
+        let (pixel, estimated_ma) = light.wire_pixel();
+        assert!(pixel[0] < 255);
+        let mut standard = [[255; 4]; 16];
+        let sum = cap_frame(&mut standard, budget);
+        assert_eq!(light.frame_current_ma(sum), estimated_ma);
+        assert_eq!(standard, [pixel; 16]);
+        let sum = dither_frame(&[light.fine_wire_pixel(); 16], &mut standard, budget);
+        assert!(sum <= budget);
+        assert!(light.frame_current_ma(sum) <= 1_000);
+
+        light.set_led_count(MAX_PIXELS);
+        light.set_pixel_current_ma(MAX_PIXEL_CURRENT_MA);
+        let (_, estimated_ma) = light.wire_pixel();
+        assert!(estimated_ma <= 1_000);
     }
 
     #[test]

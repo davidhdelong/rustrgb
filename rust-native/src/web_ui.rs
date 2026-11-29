@@ -7,7 +7,7 @@ use core::net::Ipv4Addr;
 use crate::{
     NAME,
     animation::MAX_80_FPS_PIXELS,
-    light::{Light, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
+    light::{Light, MAX_CURRENT_LIMIT_MA, MAX_PIXEL_CURRENT_MA, MAX_PIXELS},
     settings::Settings,
     white_temperature::{MAX_WHITE_KELVIN, MIN_WHITE_KELVIN},
 };
@@ -181,6 +181,7 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
         .map_or_else(String::new, |kelvin| kelvin.to_string());
     let led_count = settings.led_count;
     let current = settings.current_limit_ma;
+    let pixel_current = settings.pixel_current_ma;
     let fast_checked = if settings.animation_80_fps {
         " checked"
     } else {
@@ -206,6 +207,10 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
 <form class="setting-row" data-setting action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{current}" required></label>
 <button class="secondary">Save current limit</button></form>
+<form class="setting-row" data-setting action="/settings/pixel-current" method="post"><div><label>Pixel current at full RGBW (mA)
+<input type="number" name="pixel_current_ma" min="1" max="{MAX_PIXEL_CURRENT_MA}" step="1" value="{pixel_current}" aria-describedby="pixel-current-help" required></label>
+<p class="hint" id="pixel-current-help">Use the active draw of one addressable pixel with all four channels at full output. Idle current is estimated separately.</p></div>
+<button class="secondary">Save pixel current</button></form>
 <form class="stack" data-setting action="/settings/white-temperature" method="post"><label>White LED temperature (K)
 <input type="number" name="white_temperature_kelvin" min="{MIN_WHITE_KELVIN}" max="{MAX_WHITE_KELVIN}" step="1" value="{temperature}" aria-describedby="white-temperature-help"></label>
 <p class="hint" id="white-temperature-help">Use the strip’s white LED rating for Alexa’s warm and cool white commands. Leave blank for the default mix.</p>
@@ -244,7 +249,8 @@ mod tests {
     #[test]
     fn settings_enable_live_saves_only_for_forms_that_keep_the_connection() {
         let html = settings_page(&Settings::default(), Ipv4Addr::LOCALHOST, "Settings saved.");
-        assert_eq!(html.matches("data-setting action=").count(), 5);
+        assert_eq!(html.matches("data-setting action=").count(), 6);
+        assert!(html.contains(r#"name="pixel_current_ma" min="1" max="1000" step="1" value="55""#));
         assert!(!html.contains("data-setting action=\"/wifi\""));
         assert!(!html.contains("data-setting action=\"/update\""));
         assert!(html.contains("data-feedback>Settings saved."));
