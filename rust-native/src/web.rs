@@ -83,6 +83,7 @@ struct Shared<'a> {
     upload: Mutex<NoopRawMutex, ()>,
     restart_at: Cell<Option<Instant>>,
     displayed_current_ma: &'a Cell<u32>,
+    animation_80_fps: &'a Cell<bool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -97,6 +98,7 @@ pub async fn serve(
     wifi_status: &str,
     clear_wifi: &RefCell<bool>,
     displayed_current_ma: &Cell<u32>,
+    animation_80_fps: &Cell<bool>,
 ) -> ! {
     let shared = Shared {
         store: RefCell::new(store),
@@ -104,6 +106,7 @@ pub async fn serve(
         upload: Mutex::new(()),
         restart_at: Cell::new(None),
         displayed_current_ma,
+        animation_80_fps,
     };
     let mut confirmation = update::BootConfirmation::new(startup);
     join(
@@ -395,6 +398,42 @@ async fn exchange(
                     )
                 }
             }
+            ("POST", "/settings/frame-rate") if !setup && form_request => {
+                let enabled = match field(&form(data), "animation_80_fps").as_str() {
+                    "1" => Some(true),
+                    "" => Some(false),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    let mut changed = settings.clone();
+                    changed.animation_80_fps = enabled;
+                    let saved = if enabled == settings.animation_80_fps {
+                        Ok(())
+                    } else {
+                        store.save(&changed)
+                    };
+                    match saved {
+                        Ok(()) => {
+                            **settings = changed;
+                            shared.animation_80_fps.set(enabled);
+                            html(
+                                200,
+                                settings_page(&settings, ip, "Animation frame rate saved."),
+                            )
+                        }
+                        Err(error) => save_error_reply(
+                            error,
+                            "Could not save the animation frame rate.",
+                            false,
+                        ),
+                    }
+                } else {
+                    html(
+                        400,
+                        settings_page(&settings, ip, "Invalid animation frame rate."),
+                    )
+                }
+            }
             ("POST", "/settings/current-limit") if !setup && form_request => {
                 let limit = field(&form(data), "current_limit_ma")
                     .parse::<u32>()
@@ -539,7 +578,8 @@ async fn exchange(
                     "alexa_name": settings.alexa_name, "ssid":settings.wifi.as_ref().map(|w| &w.ssid),
                     "uptime":startup.elapsed().as_secs(), "ip":ip.to_string(), "wifi_status": wifi_status,
                     "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma,
-                    "white_temperature_kelvin":settings.white_temperature_kelvin
+                    "white_temperature_kelvin":settings.white_temperature_kelvin,
+                    "animation_80_fps":settings.animation_80_fps
                 }),
             ),
             ("POST", "/json" | "/json/state")

@@ -6,6 +6,7 @@ use core::net::Ipv4Addr;
 
 use crate::{
     NAME,
+    animation::MAX_80_FPS_PIXELS,
     light::{Light, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
     settings::Settings,
     white_temperature::{MAX_WHITE_KELVIN, MIN_WHITE_KELVIN},
@@ -180,6 +181,11 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
         .map_or_else(String::new, |kelvin| kelvin.to_string());
     let led_count = settings.led_count;
     let current = settings.current_limit_ma;
+    let fast_checked = if settings.animation_80_fps {
+        " checked"
+    } else {
+        ""
+    };
     let alexa_name = escape(&settings.alexa_name);
     let wifi = wifi_form("Change network", ssid);
     let message = feedback(message);
@@ -193,6 +199,10 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
 <form class="setting-row" data-setting action="/settings/leds" method="post"><label>LED count
 <input type="number" name="led_count" min="1" max="{MAX_PIXELS}" step="1" value="{led_count}" required></label>
 <button class="secondary">Save LED count</button></form>
+<form class="setting-row" data-setting action="/settings/frame-rate" method="post"><div>
+<label class="inline-field"><span>80 FPS animation</span><input class="switch" type="checkbox" name="animation_80_fps" value="1" aria-describedby="frame-rate-help"{fast_checked}></label>
+<p class="hint" id="frame-rate-help">Up to {MAX_80_FPS_PIXELS} LEDs. Longer strips use 60 FPS.</p>
+</div><button class="secondary">Save frame rate</button></form>
 <form class="setting-row" data-setting action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{current}" required></label>
 <button class="secondary">Save current limit</button></form>
@@ -234,12 +244,24 @@ mod tests {
     #[test]
     fn settings_enable_live_saves_only_for_forms_that_keep_the_connection() {
         let html = settings_page(&Settings::default(), Ipv4Addr::LOCALHOST, "Settings saved.");
-        assert_eq!(html.matches("data-setting action=").count(), 4);
+        assert_eq!(html.matches("data-setting action=").count(), 5);
         assert!(!html.contains("data-setting action=\"/wifi\""));
         assert!(!html.contains("data-setting action=\"/update\""));
         assert!(html.contains("data-feedback>Settings saved."));
         assert!(!setup_page("").contains("/ui.js"));
         assert!(page("<unavailable>", false).contains("&lt;unavailable&gt;"));
         assert!(uptime_page(3_600).contains("0d 01h 00m 00s"));
+    }
+
+    #[test]
+    fn settings_show_the_saved_frame_rate_and_led_limit() {
+        let mut settings = Settings::default();
+        let checkbox = r#"name="animation_80_fps" value="1" aria-describedby="frame-rate-help""#;
+        let html = settings_page(&settings, Ipv4Addr::LOCALHOST, "");
+        assert!(html.contains(&format!("{checkbox}>")));
+        assert!(html.contains("Up to 283 LEDs. Longer strips use 60 FPS."));
+        settings.animation_80_fps = true;
+        let html = settings_page(&settings, Ipv4Addr::LOCALHOST, "");
+        assert!(html.contains(&format!("{checkbox} checked>")));
     }
 }

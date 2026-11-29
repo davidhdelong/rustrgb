@@ -54,6 +54,8 @@ pub struct Settings {
     pub current_limit_ma: u32,
     #[serde(default)]
     pub white_temperature_kelvin: Option<u16>,
+    #[serde(default)]
+    pub animation_80_fps: bool,
 }
 
 const fn default_led_count() -> usize {
@@ -70,6 +72,7 @@ impl Default for Settings {
             led_count: default_led_count(),
             current_limit_ma: default_current_limit_ma(),
             white_temperature_kelvin: None,
+            animation_80_fps: false,
         }
     }
 }
@@ -334,6 +337,7 @@ mod tests {
             led_count: 120,
             current_limit_ma: 1_000,
             white_temperature_kelvin: Some(4_000),
+            animation_80_fps: true,
         };
         store.save(&settings).unwrap();
         store.clear_wifi(&settings).unwrap();
@@ -343,6 +347,7 @@ mod tests {
         assert_eq!(loaded.update_key, settings.update_key);
         assert_eq!(loaded.led_count, settings.led_count);
         assert_eq!(loaded.current_limit_ma, settings.current_limit_ma);
+        assert!(loaded.animation_80_fps);
         assert_eq!(
             loaded.white_temperature_kelvin,
             settings.white_temperature_kelvin
@@ -391,6 +396,21 @@ mod tests {
         store.save(&settings).unwrap();
         let (_, loaded) = SettingsStore::open(store.flash);
         assert_eq!(loaded.white_temperature_kelvin, None);
+    }
+
+    #[test]
+    fn animation_frame_rate_defaults_to_sixty_and_persists_changes() {
+        let legacy = br#"{"wifi":null,"pending":null,"alexa_name":"Test","update_key":""}"#;
+        let mut settings: Settings = serde_json::from_slice(legacy).unwrap();
+        assert!(!settings.animation_80_fps);
+        let (mut store, _) = SettingsStore::open(Flash::new());
+        for enabled in [true, false] {
+            settings.animation_80_fps = enabled;
+            store.save(&settings).unwrap();
+            let (reopened, reloaded) = SettingsStore::open(store.flash);
+            assert_eq!(reloaded.animation_80_fps, enabled);
+            store = reopened;
+        }
     }
 
     #[test]

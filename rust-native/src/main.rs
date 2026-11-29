@@ -52,7 +52,10 @@ mod web;
 mod web_ui;
 mod white_temperature;
 
-use animation::{Pixel, Sweep, cap_frame, frame_interval_us};
+use animation::{
+    BYTES_PER_PIXEL, LATCH_BYTES, LED_SPI_KHZ, Pixel, Sweep, cap_frame, frame_interval_us,
+    wire_time_us,
+};
 use hue::Bridge;
 use light::{LEGACY_MAX_PIXELS, Light, MAX_PIXELS};
 use settings::{Credentials, SaveError, Store};
@@ -63,10 +66,7 @@ pub const NAME: &str = match option_env!("RUSTRGB_NAME") {
 };
 pub const PIXELS: usize = 270;
 const AP_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 1);
-const BYTES_PER_PIXEL: usize = 16;
-const LATCH_BYTES: usize = 64;
 const FRAME_SIZE: usize = LEGACY_MAX_PIXELS * BYTES_PER_PIXEL + LATCH_BYTES;
-const LED_SPI_KHZ: u32 = 3_200;
 const LED_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 const SSDP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
@@ -221,6 +221,7 @@ async fn main(spawner: Spawner) -> ! {
     initial_light.set_white_temperature_kelvin(settings.white_temperature_kelvin);
     let light = RefCell::new(initial_light);
     let displayed_current_ma = Cell::new(initial_light.frame_current_ma(0));
+    let animation_80_fps = Cell::new(settings.animation_80_fps);
     println!("{NAME} firmware {}", env!("CARGO_PKG_VERSION"));
     println!("Firmware update key: {}", settings.update_key);
     if setup {
@@ -257,6 +258,7 @@ async fn main(spawner: Spawner) -> ! {
             wifi_status,
             &clear_wifi,
             &displayed_current_ma,
+            &animation_80_fps,
         ),
         async {
             let mut sweep = Sweep::new();
@@ -322,7 +324,8 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                 }
-                let interval = Duration::from_micros(frame_interval_us(wire_time_us(frame_bytes)));
+                let interval =
+                    Duration::from_micros(frame_interval_us(frame_bytes, animation_80_fps.get()));
                 Timer::at(frame_start + interval).await;
             }
         },
@@ -361,10 +364,6 @@ async fn recover_without_wifi(
 }
 
 type StripOutput<'a> = (SpiDma<'a, Blocking>, DmaTxBuf);
-
-fn wire_time_us(bytes: usize) -> u64 {
-    (bytes as u64 * 8_000).div_ceil(u64::from(LED_SPI_KHZ))
-}
 
 async fn send_frame<'a>(
     (spi, mut tx): StripOutput<'a>,

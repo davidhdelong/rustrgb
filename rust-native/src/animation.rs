@@ -1,8 +1,16 @@
 use crate::light::MAX_PIXELS;
 
 pub const DURATION_MS: u64 = 5_000;
+pub const BYTES_PER_PIXEL: usize = 16;
+pub const LATCH_BYTES: usize = 64;
+pub const LED_SPI_KHZ: u32 = 3_200;
 const FRAME_TARGET_US: u64 = 1_000_000u64.div_ceil(60);
+const FAST_FRAME_TARGET_US: u64 = 1_000_000u64.div_ceil(80);
 const FRAME_HEADROOM_US: u64 = 1_000;
+pub const MAX_80_FPS_PIXELS: usize =
+    (((FAST_FRAME_TARGET_US - FRAME_HEADROOM_US) * LED_SPI_KHZ as u64 / 8_000) as usize
+        - LATCH_BYTES)
+        / BYTES_PER_PIXEL;
 const BLEND_MS: u32 = 600;
 const SWEEP_TRAVEL_MS: u32 = DURATION_MS as u32 - BLEND_MS;
 const SCALE: u32 = 1_024;
@@ -13,8 +21,17 @@ const BURST_EDGE_MS: u32 = 400;
 
 pub type Pixel = [u8; 4];
 
-pub fn frame_interval_us(wire_time_us: u64) -> u64 {
-    FRAME_TARGET_US.max(wire_time_us + FRAME_HEADROOM_US)
+pub fn wire_time_us(bytes: usize) -> u64 {
+    (bytes as u64 * 8_000).div_ceil(u64::from(LED_SPI_KHZ))
+}
+
+pub fn frame_interval_us(frame_bytes: usize, animation_80_fps: bool) -> u64 {
+    let required_us = wire_time_us(frame_bytes) + FRAME_HEADROOM_US;
+    if animation_80_fps && required_us <= FAST_FRAME_TARGET_US {
+        FAST_FRAME_TARGET_US
+    } else {
+        FRAME_TARGET_US.max(required_us)
+    }
 }
 
 pub struct Sweep {
@@ -187,10 +204,62 @@ mod tests {
 
     #[test]
     fn frame_interval_targets_sixty_fps_when_the_strip_fits() {
-        assert_eq!(frame_interval_us(10_960), 16_667); // 270 pixels
-        assert_eq!(frame_interval_us(15_640), 16_667); // 387 pixels
-        assert_eq!(frame_interval_us(15_680), 16_680); // 388 pixels
-        assert_eq!(frame_interval_us(24_160), 25_160); // 600 pixels on the startup clear
+        assert_eq!(
+            frame_interval_us(270 * BYTES_PER_PIXEL + LATCH_BYTES, false),
+            16_667
+        );
+        assert_eq!(
+            frame_interval_us(387 * BYTES_PER_PIXEL + LATCH_BYTES, false),
+            16_667
+        );
+        assert_eq!(
+            frame_interval_us(600 * BYTES_PER_PIXEL + LATCH_BYTES, false),
+            25_160
+        );
+    }
+
+    #[test]
+    fn eighty_fps_requires_room_for_the_frame_and_processing() {
+        assert_eq!(MAX_80_FPS_PIXELS, 283);
+        for (count, interval) in [
+            (270, 12_500),
+            (283, 12_500),
+            (284, 16_667),
+            (387, 16_667),
+            (600, 25_160),
+        ] {
+            assert_eq!(
+                frame_interval_us(count * BYTES_PER_PIXEL + LATCH_BYTES, true),
+                interval
+            );
+        }
+    }
+
+    #[test]
+    fn changing_frame_rate_during_animation_preserves_the_five_second_duration() {
+        let start = [0, 125, 0, 0];
+        let target = [40, 0, 90, 10];
+        let bytes = 270 * BYTES_PER_PIXEL + LATCH_BYTES;
+        for power_on in [false, true] {
+            let mut sweep = Sweep::new();
+            let mut pixels = [start; 270];
+            if power_on {
+                sweep.start_power_on(&pixels, 0);
+            } else {
+                sweep.start(&pixels, 0);
+            }
+
+            let mut elapsed_us = 0;
+            while elapsed_us < DURATION_MS * 1_000 {
+                sweep.render(elapsed_us / 1_000, target, &mut pixels);
+                assert!(sweep.is_active());
+                let fast = elapsed_us >= 1_000_000 && elapsed_us < 4_000_000;
+                elapsed_us += frame_interval_us(bytes, fast);
+            }
+            sweep.render(DURATION_MS, target, &mut pixels);
+            assert_eq!(pixels, [target; 270]);
+            assert!(!sweep.is_active());
+        }
     }
 
     #[test]
