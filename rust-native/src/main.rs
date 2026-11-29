@@ -10,7 +10,7 @@ use core::{
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::join::join3;
+use embassy_futures::{join::join3, select::select};
 use embassy_net::{
     Config as NetConfig, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
@@ -236,25 +236,15 @@ async fn main(spawner: Spawner) -> ! {
             if setup {
                 core::future::pending::<()>().await;
             } else {
-                let mut discovery_started = false;
                 loop {
                     join_station(&mut wifi, stack).await;
                     if let Some(ip) = stack.config_v4() {
                         println!("{NAME} ready at http://{}/", ip.address.address());
                     }
-                    if !discovery_started {
-                        spawner.spawn(
-                            ssdp_task(
-                                stack,
-                                Bridge::new(
-                                    efuse::base_mac_address().as_bytes().try_into().unwrap(),
-                                ),
-                            )
-                            .unwrap(),
-                        );
-                        discovery_started = true;
+                    select(stack.wait_link_down(), serve_discovery(stack, &bridge)).await;
+                    if let Err(error) = stack.leave_multicast_group(SSDP) {
+                        println!("Could not leave Alexa discovery group: {error:?}");
                     }
-                    stack.wait_link_down().await;
                 }
             }
         },
@@ -452,13 +442,18 @@ async fn dhcp_task(stack: Stack<'static>) {
     }
 }
 
-#[embassy_executor::task]
-async fn ssdp_task(stack: Stack<'static>, bridge: Bridge) {
+async fn serve_discovery(stack: Stack<'_>, bridge: &Bridge) -> ! {
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 3], [PacketMetadata::EMPTY; 3]);
     let (mut rx, mut tx) = ([0; 2048], [0; 2048]);
     let mut udp = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
-    udp.bind(1900).unwrap();
-    stack.join_multicast_group(SSDP).unwrap();
+    while let Err(error) = udp.bind(1900) {
+        println!("Could not bind Alexa discovery socket: {error:?}");
+        Timer::after_secs(2).await;
+    }
+    while let Err(error) = stack.join_multicast_group(SSDP) {
+        println!("Could not join Alexa discovery group: {error:?}");
+        Timer::after_secs(2).await;
+    }
     let mut packet = [0; 1024];
     loop {
         if let Ok((count, remote)) = udp.recv_from(&mut packet).await {

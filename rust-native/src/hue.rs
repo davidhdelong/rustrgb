@@ -1,7 +1,6 @@
 use alloc::{
     format,
     string::{String, ToString},
-    vec::Vec,
 };
 use core::net::Ipv4Addr;
 
@@ -98,16 +97,13 @@ impl Bridge {
     }
 
     pub fn get_named(&self, path: &str, light: Light, name: &str) -> Value {
-        let uri: Vec<_> = path
-            .trim_end_matches('/')
-            .trim_start_matches('/')
-            .split('/')
-            .collect();
-        let entry = self.light(light, name);
-        match uri.as_slice() {
-            ["api", _, "lights"] => json!({&self.key: entry}),
-            ["api", _, "lights", id] if *id == self.key => entry,
-            ["api", _, "lights", _] => error(3, path, "light not found"),
+        let Some(mut parts) = light_path(path) else {
+            return json!({});
+        };
+        match (parts.next(), parts.next()) {
+            (None, None) => json!({&self.key: self.light(light, name)}),
+            (Some(id), None) if id == self.key => self.light(light, name),
+            (Some(_), None) => error(3, path, "light not found"),
             _ => json!({}),
         }
     }
@@ -133,9 +129,10 @@ impl Bridge {
             HueColor::Hs { hue, sat } => ("hs", hue, sat, rgb_xy(light.color), 284),
             HueColor::Xy(xy) => ("xy", 0, 0, xy, 284),
         };
+        let brightness = ((light.effective_brightness() + 127) / 255) as u8;
         json!({
             "state": {
-                "on": light.effective_on(), "bri": light.brightness.saturating_sub(1),
+                "on": light.effective_on(), "bri": brightness.saturating_sub(1),
                 "hue": hue, "sat": sat, "effect": "none", "xy": xy, "ct": ct,
                 "alert": "none", "colormode": mode, "mode": "homeautomation", "reachable": true
             },
@@ -146,8 +143,12 @@ impl Bridge {
     }
 
     pub fn update(&self, path: &str, body: &Value, light: &mut Light) -> Value {
-        let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-        if !matches!(parts.as_slice(), ["api", _, "lights", id, "state"] if *id == self.key) {
+        let valid_path = light_path(path).is_some_and(|mut parts| {
+            parts.next() == Some(self.key.as_str())
+                && parts.next() == Some("state")
+                && parts.next().is_none()
+        });
+        if !valid_path {
             return error(3, path, "light not found");
         }
         let Some(body) = body.as_object() else {
@@ -164,6 +165,12 @@ impl Bridge {
             Err(message) => error(7, path, message),
         }
     }
+}
+
+fn light_path(path: &str) -> Option<impl Iterator<Item = &str>> {
+    let mut parts = path.trim_matches('/').split('/');
+    (parts.next() == Some("api") && parts.next().is_some() && parts.next() == Some("lights"))
+        .then_some(parts)
 }
 
 fn error(code: u8, path: &str, message: &str) -> Value {
@@ -367,6 +374,55 @@ mod tests {
         assert_eq!(light.wled()["seg"][0]["on"], false);
         bridge.update(state, &json!({"bri": 120}), &mut light);
         assert!(light.effective_on());
+    }
+
+    #[test]
+    fn reports_effective_brightness_without_changing_either_wled_level() {
+        let bridge = Bridge::new([2, 0, 0, 0, 0, 1]);
+        let mut light = Light::default();
+        let path = "/api/client/lights/128";
+
+        light
+            .update_wled(&json!({"bri": 128, "seg": {"bri": 128}}))
+            .unwrap();
+        assert_eq!(bridge.get_named(path, light, NAME)["state"]["bri"], 63);
+        assert_eq!(light.wled()["bri"], 128);
+        assert_eq!(light.wled()["seg"][0]["bri"], 128);
+
+        light.update_wled(&json!({"on": false})).unwrap();
+        let state = bridge.get_named(path, light, NAME);
+        assert_eq!(state["state"]["on"], false);
+        assert_eq!(state["state"]["bri"], 63);
+
+        light
+            .update_wled(&json!({"bri": 255, "seg": {"bri": 255}}))
+            .unwrap();
+        assert_eq!(bridge.get_named(path, light, NAME)["state"]["bri"], 254);
+    }
+
+    #[test]
+    fn hue_routes_keep_distinct_responses_for_unmatched_paths() {
+        let bridge = Bridge::new([2, 0, 0, 0, 0, 1]);
+        let mut light = Light::default();
+        assert_eq!(
+            bridge.get_named("/api/client/lights/128/", light, NAME)["uniqueid"],
+            bridge.unique_id
+        );
+        assert_eq!(
+            bridge.get_named("/api/client/lights/bad", light, NAME)[0]["error"]["type"],
+            3
+        );
+        assert_eq!(
+            bridge.get_named("/api/client/lights/128/extra", light, NAME),
+            json!({})
+        );
+        let reply = bridge.update(
+            "/api/client/lights/128/state/extra",
+            &json!({"on": true}),
+            &mut light,
+        );
+        assert_eq!(reply[0]["error"]["type"], 3);
+        assert!(!light.on);
     }
 
     #[test]

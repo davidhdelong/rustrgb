@@ -111,7 +111,7 @@ impl Light {
             .then(|| (self.output_pwm(), self.effective_brightness()))
     }
 
-    fn effective_brightness(self) -> u32 {
+    pub(crate) fn effective_brightness(self) -> u32 {
         u32::from(self.brightness) * u32::from(self.segment_brightness)
     }
 
