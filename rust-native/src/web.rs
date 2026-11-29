@@ -22,7 +22,6 @@ use crate::{
     AP_IP, NAME, http_origin,
     hue::Bridge,
     light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
-    ota_metadata::Confirmation,
     settings::{Credentials, SaveError, Settings, Store},
     update,
     web_ui::{controls, page, settings_page, setup_page, uptime_page},
@@ -106,8 +105,7 @@ pub async fn serve(
         restart_at: Cell::new(None),
         displayed_current_ma,
     };
-    let mut confirmation = None;
-    let mut next_confirmation = startup;
+    let mut confirmation = update::BootConfirmation::new(startup);
     join(
         async {
             loop {
@@ -119,39 +117,21 @@ pub async fn serve(
                     esp_hal::system::software_reset();
                 }
                 if *clear_wifi.borrow() && shared.restart_at.get().is_none() {
-                    let mut new = (**shared.settings.borrow()).clone();
-                    new.wifi = None;
-                    new.pending = None;
-                    if shared.store.borrow_mut().save(&new).is_ok() {
+                    if shared
+                        .store
+                        .borrow_mut()
+                        .clear_wifi(&shared.settings.borrow())
+                        .is_ok()
+                    {
                         esp_hal::system::software_reset();
                     }
                     esp_println::println!("Could not clear Wi-Fi settings");
                     *clear_wifi.borrow_mut() = false;
                 }
-                if !matches!(confirmation, Some(Confirmation::Confirmed)) {
-                    if Instant::now() >= next_confirmation {
-                        next_confirmation = Instant::now() + Duration::from_secs(1);
-                        if confirmation.is_none() {
-                            confirmation =
-                                update::confirmation(&mut shared.store.borrow_mut()).ok();
-                        }
-                        if let Some(work) = confirmation {
-                            if (setup || stack.is_config_up())
-                                && work.commit(&mut shared.store.borrow_mut().flash).is_ok()
-                            {
-                                confirmation = Some(Confirmation::Confirmed);
-                            }
-                        }
-                    }
-                    if confirmation.is_none_or(|work| work.requires_rollback())
-                        && startup.elapsed() > Duration::from_secs(75)
-                    {
-                        esp_println::println!(
-                            "Could not confirm firmware before the boot deadline"
-                        );
-                        esp_hal::system::software_reset();
-                    }
-                }
+                confirmation.poll(
+                    &mut shared.store.borrow_mut(),
+                    setup || stack.is_config_up(),
+                );
                 Timer::after_millis(100).await;
             }
         },

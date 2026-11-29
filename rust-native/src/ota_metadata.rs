@@ -94,8 +94,8 @@ impl Confirmation {
         }
     }
 
-    pub fn requires_rollback(self) -> bool {
-        matches!(self, Self::Write { trial: true, .. })
+    pub fn rollback_due(confirmation: Option<Self>, uptime_secs: u64) -> bool {
+        uptime_secs >= 75 && matches!(confirmation, Some(Self::Write { trial: true, .. }))
     }
 
     pub fn commit(self, flash: &mut impl NorFlash) -> Result<(), ()> {
@@ -121,7 +121,7 @@ mod tests {
         data: [[u8; 32]; 2],
         fail_write: bool,
         skip_write: bool,
-        fail_read: bool,
+        unreadable_sector: Option<u32>,
     }
 
     impl Flash {
@@ -130,7 +130,7 @@ mod tests {
                 data: [[0xff; 32]; 2],
                 fail_write: false,
                 skip_write: false,
-                fail_read: false,
+                unreadable_sector: None,
             }
         }
     }
@@ -143,7 +143,7 @@ mod tests {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
-            if core::mem::take(&mut self.fail_read) {
+            if self.unreadable_sector == Some(offset) {
                 return Err(NorFlashErrorKind::Other);
             }
             bytes
@@ -199,7 +199,7 @@ mod tests {
         write_record(&mut flash, PREVIOUS).unwrap();
         write_record(&mut flash, TRIAL).unwrap();
         let confirm = Confirmation::for_slot(read_records(&mut flash).unwrap(), 1);
-        assert!(confirm.requires_rollback());
+        assert!(Confirmation::rollback_due(Some(confirm), 75));
         flash.fail_write = true;
         assert!(confirm.commit(&mut flash).is_err());
         assert_eq!(read_records(&mut flash).unwrap(), [Some(PREVIOUS), None]);
@@ -225,7 +225,33 @@ mod tests {
     fn record_read_errors_stay_distinct_from_blank_flash() {
         let mut flash = Flash::new();
         assert_eq!(read_records(&mut flash).unwrap(), [None, None]);
-        flash.fail_read = true;
+        flash.unreadable_sector = Some(META[0]);
         assert!(read_records(&mut flash).is_err());
+    }
+
+    #[test]
+    fn rollback_deadline_applies_only_to_a_known_trial() {
+        let mut flash = Flash::new();
+        write_record(&mut flash, PREVIOUS).unwrap();
+        write_record(&mut flash, TRIAL).unwrap();
+        let confirmed = Confirmation::for_slot(read_records(&mut flash).unwrap(), 0);
+        let trial = Confirmation::for_slot(read_records(&mut flash).unwrap(), 1);
+        assert!(!Confirmation::rollback_due(Some(trial), 74));
+        assert!(Confirmation::rollback_due(Some(trial), 75));
+        assert!(!Confirmation::rollback_due(Some(confirmed), 75));
+
+        flash.unreadable_sector = Some(META[1]);
+        assert_eq!(read_record(&mut flash, 0), Ok(Some(PREVIOUS)));
+        for elapsed in [75, 150] {
+            let unknown = read_records(&mut flash)
+                .ok()
+                .map(|records| Confirmation::for_slot(records, 0));
+            assert!(unknown.is_none());
+            assert!(!Confirmation::rollback_due(unknown, elapsed));
+        }
+
+        flash.unreadable_sector = None;
+        let recovered = Confirmation::for_slot(read_records(&mut flash).unwrap(), 0);
+        assert!(!Confirmation::rollback_due(Some(recovered), 150));
     }
 }

@@ -172,6 +172,13 @@ impl<F: NorFlash> SettingsStore<F> {
             .flatten()
     }
 
+    pub fn clear_wifi(&mut self, settings: &Settings) -> Result<(), SaveError> {
+        let mut cleared = settings.clone();
+        cleared.wifi = None;
+        cleared.pending = None;
+        self.save(&cleared)
+    }
+
     pub fn save(&mut self, settings: &Settings) -> Result<(), SaveError> {
         if self.reads_incomplete {
             // A copy that could not be read at boot may hold settings newer than the ones in RAM.
@@ -313,6 +320,32 @@ mod tests {
             ssid: ssid.into(),
             password: "test-password".into(),
         }
+    }
+
+    #[test]
+    fn clearing_wifi_preserves_other_settings() {
+        let (mut store, _) = SettingsStore::open(Flash::new());
+        let settings = Settings {
+            wifi: Some(credentials("Saved")),
+            pending: Some(credentials("Trial")),
+            alexa_name: "TV".into(),
+            update_key: "test-key".into(),
+            led_count: 120,
+            current_limit_ma: 1_000,
+            white_temperature_kelvin: Some(4_000),
+        };
+        store.save(&settings).unwrap();
+        store.clear_wifi(&settings).unwrap();
+        let (_, loaded) = SettingsStore::open(store.flash);
+        assert!(loaded.wifi.is_none() && loaded.pending.is_none());
+        assert_eq!(loaded.alexa_name, settings.alexa_name);
+        assert_eq!(loaded.update_key, settings.update_key);
+        assert_eq!(loaded.led_count, settings.led_count);
+        assert_eq!(loaded.current_limit_ma, settings.current_limit_ma);
+        assert_eq!(
+            loaded.white_temperature_kelvin,
+            settings.white_temperature_kelvin
+        );
     }
 
     #[test]

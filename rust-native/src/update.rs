@@ -2,6 +2,7 @@ use alloc::format;
 
 use core::cell::RefCell;
 
+use embassy_time::{Duration, Instant};
 use embedded_storage::nor_flash::NorFlash;
 use esp_bootloader_esp_idf::partitions::{PARTITION_TABLE_MAX_LEN, read_partition_table};
 use sha2::{Digest, Sha256};
@@ -31,10 +32,51 @@ fn running_slot(store: &mut Store) -> Result<usize, ()> {
         .ok_or(())
 }
 
-pub fn confirmation(store: &mut Store) -> Result<Confirmation, ()> {
+fn confirmation(store: &mut Store) -> Result<Confirmation, ()> {
     let slot = running_slot(store)?;
     let records = ota_metadata::read_records(&mut store.flash)?;
     Ok(Confirmation::for_slot(records, slot))
+}
+
+pub struct BootConfirmation {
+    work: Option<Confirmation>,
+    startup: Instant,
+    next_check: Instant,
+}
+
+impl BootConfirmation {
+    pub fn new(startup: Instant) -> Self {
+        Self {
+            work: None,
+            startup,
+            next_check: startup,
+        }
+    }
+
+    pub fn poll(&mut self, store: &mut Store, ready: bool) {
+        if matches!(self.work, Some(Confirmation::Confirmed)) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next_check {
+            self.next_check = now + Duration::from_secs(1);
+            if self.work.is_none() {
+                self.work = confirmation(store).ok();
+            }
+            if ready
+                && self
+                    .work
+                    .is_some_and(|work| work.commit(&mut store.flash).is_ok())
+            {
+                self.work = Some(Confirmation::Confirmed);
+            }
+        }
+        // An unreadable record leaves the boot state unknown. Keep retrying without resetting.
+        if Confirmation::rollback_due(self.work, self.startup.elapsed().as_secs()) {
+            esp_println::println!("Could not confirm firmware before the boot deadline");
+            esp_hal::system::software_reset();
+        }
+    }
 }
 
 fn key_matches(input: &str, expected: &str) -> bool {

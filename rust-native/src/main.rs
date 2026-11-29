@@ -121,6 +121,7 @@ async fn main(spawner: Spawner) -> ! {
     let credentials = pending.as_ref().or(settings.wifi.as_ref());
     let setup = credentials.is_none();
     let config = credentials.map_or_else(|| access_point(&ap_ssid), station);
+    let button = Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up));
     let (mut wifi, interfaces) = match esp_radio::wifi::new(
         p.WIFI,
         ControllerConfig::default().with_initial_config(config),
@@ -130,7 +131,10 @@ async fn main(spawner: Spawner) -> ! {
             println!("Could not initialize the trial Wi-Fi network: {error:?}");
             esp_hal::system::software_reset();
         }
-        Err(error) => panic!("initialize Wi-Fi: {error:?}"),
+        Err(error) => {
+            println!("Could not initialize Wi-Fi: {error:?}");
+            recover_without_wifi(button, &mut store, &settings, startup).await
+        }
     };
     if settings.update_key.is_empty() {
         settings.update_key = format!(
@@ -219,7 +223,6 @@ async fn main(spawner: Spawner) -> ! {
     initial_light.set_white_temperature_kelvin(settings.white_temperature_kelvin);
     let light = RefCell::new(initial_light);
     let displayed_current_ma = Cell::new(initial_light.frame_current_ma(0));
-    let button = Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up));
     println!("{NAME} firmware {}", env!("CARGO_PKG_VERSION"));
     println!("Firmware update key: {}", settings.update_key);
     if setup {
@@ -324,6 +327,35 @@ async fn main(spawner: Spawner) -> ! {
     )
     .await;
     unreachable!()
+}
+
+async fn recover_without_wifi(
+    button: Input<'_>,
+    store: &mut Store,
+    settings: &settings::Settings,
+    startup: Instant,
+) -> ! {
+    println!(
+        "Press EN to retry Wi-Fi initialization, or hold BOOT for six seconds and release to clear saved Wi-Fi."
+    );
+    let mut confirmation = update::BootConfirmation::new(startup);
+    let mut pressed = None;
+    let mut ticker = Ticker::every(Duration::from_millis(25));
+    loop {
+        confirmation.poll(store, false);
+        if button.is_low() {
+            pressed.get_or_insert_with(Instant::now);
+        } else if pressed
+            .take()
+            .is_some_and(|since| since.elapsed() >= Duration::from_secs(6))
+        {
+            match store.clear_wifi(settings) {
+                Ok(()) => esp_hal::system::software_reset(),
+                Err(error) => println!("Could not clear Wi-Fi settings: {error:?}"),
+            }
+        }
+        ticker.next().await;
+    }
 }
 
 fn fill_frame<'a>(
