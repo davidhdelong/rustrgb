@@ -4,9 +4,9 @@ This build targets the ESP32 revision 3 hardware with 4 MB of flash. Its applica
 
 The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 mA current limit. The output uses 800 kbit/s timing and 32-bit GRBW byte order (green, red, blue, white). The web page controls a single solid RGBW strip and uses the same WLED Dual white-channel behavior. Alexa discovery preserves the original MAC-based identity. Settings lets you change the name Alexa sees, view uptime and the current IP, try a new Wi-Fi network, and upload firmware. The controller tries a new network for up to 40 seconds before reconnecting to the previous Wi-Fi.
 
-Set the number of connected pixels in **Settings → LED strip**. The controller keeps your existing count of 270 by default and accepts 1–600 pixels. The same section lets you set the estimated current limit from 1 to 4,000 mA. Both settings take effect immediately and survive reboots. When the limit is below estimated idle draw, the LEDs go dark and the controller still reports idle draw.
+Set the number of connected pixels in **Settings → LED strip**. The default is 270 and the supported range is 1–387 pixels. On upgrade, previously saved counts from 388 to 600 are capped at 387, and the startup frame turns off the remaining pixels. The same section lets you set the estimated current limit from 1 to 4,000 mA. Both settings take effect immediately and survive reboots. When the limit is below estimated idle draw, the LEDs go dark and the controller still reports idle draw.
 
-Power, color, and brightness changes take five seconds and sweep from both physical ends of the strip toward the center.
+Power, color, and brightness changes take five seconds and sweep from both physical ends of the configured strip toward the center. The animation targets 60 FPS. The 387-pixel limit leaves about 1 ms per frame for processing after the SPI transfer.
 
 The Light page previews edits and sends them when you release a slider, choose a color, or toggle power. It refreshes from the controller so Alexa changes appear while the page is open. Ordinary settings save in place. Wi-Fi changes and firmware updates show their restart status on a separate page. With JavaScript disabled, the controls still work through the forms.
 

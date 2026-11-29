@@ -52,9 +52,9 @@ mod web;
 mod web_ui;
 mod white_temperature;
 
-use animation::{Pixel, Sweep, cap_frame};
+use animation::{Pixel, Sweep, cap_frame, frame_interval_us};
 use hue::Bridge;
-use light::{Light, MAX_PIXELS};
+use light::{LEGACY_MAX_PIXELS, Light, MAX_PIXELS};
 use settings::{Credentials, SaveError, Store};
 
 pub const NAME: &str = match option_env!("RUSTRGB_NAME") {
@@ -65,7 +65,7 @@ pub const PIXELS: usize = 270;
 const AP_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 1);
 const BYTES_PER_PIXEL: usize = 16;
 const LATCH_BYTES: usize = 64;
-const FRAME_SIZE: usize = MAX_PIXELS * BYTES_PER_PIXEL + LATCH_BYTES;
+const FRAME_SIZE: usize = LEGACY_MAX_PIXELS * BYTES_PER_PIXEL + LATCH_BYTES;
 const LED_SPI_KHZ: u32 = 3_200;
 const LED_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 const SSDP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
@@ -260,17 +260,17 @@ async fn main(spawner: Spawner) -> ! {
         ),
         async {
             let mut sweep = Sweep::new();
-            // Clear the full strip on the first write, including pixels left lit before a reset.
-            let mut displayed_count = MAX_PIXELS;
+            // Also clear pixels beyond the new limit after upgrading older installations.
+            let mut displayed_count = LEGACY_MAX_PIXELS;
             let mut commanded = initial_light;
             let mut target = initial_light.wire_pixel().0;
             let mut next_frame = [[0; 4]; MAX_PIXELS];
             let mut retry_frame = true;
             let mut output = output;
-            let mut ticker = Ticker::every(Duration::from_millis(25));
             loop {
+                let frame_start = Instant::now();
                 if button.is_low() {
-                    pressed.get_or_insert_with(Instant::now);
+                    pressed.get_or_insert(frame_start);
                 } else if let Some(since) = pressed.take() {
                     if since.elapsed() >= Duration::from_secs(6) {
                         *clear_wifi.borrow_mut() = true;
@@ -280,9 +280,10 @@ async fn main(spawner: Spawner) -> ! {
                     }
                 }
                 let requested = *light.borrow();
+                let count = requested.led_count();
+                let frame_bytes = count.max(displayed_count) * BYTES_PER_PIXEL + LATCH_BYTES;
                 if requested != commanded || sweep.is_active() || retry_frame {
-                    let now_ms = Instant::now().as_millis();
-                    let count = requested.led_count();
+                    let now_ms = frame_start.as_millis();
                     if count != commanded.led_count() || count != displayed_count {
                         sweep.cancel();
                     } else if requested != commanded
@@ -318,7 +319,8 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                 }
-                ticker.next().await;
+                let interval = Duration::from_micros(frame_interval_us(wire_time_us(frame_bytes)));
+                Timer::at(frame_start + interval).await;
             }
         },
     )
@@ -357,6 +359,10 @@ async fn recover_without_wifi(
 
 type StripOutput<'a> = (SpiDma<'a, Blocking>, DmaTxBuf);
 
+fn wire_time_us(bytes: usize) -> u64 {
+    (bytes as u64 * 8_000).div_ceil(u64::from(LED_SPI_KHZ))
+}
+
 async fn send_frame<'a>(
     (spi, mut tx): StripOutput<'a>,
     pixels: &[Pixel],
@@ -372,7 +378,7 @@ async fn send_frame<'a>(
     // Let DMA run without waiting for a completion interrupt. Check the SPI hardware
     // after the expected wire time and keep the transfer owned until it completes.
     let deadline = Instant::now() + LED_FRAME_TIMEOUT;
-    Timer::after_micros((bytes as u64 * 8_000).div_ceil(u64::from(LED_SPI_KHZ))).await;
+    Timer::after_micros(wire_time_us(bytes)).await;
     while !transfer.is_done() {
         if Instant::now() >= deadline {
             println!("LED DMA transfer did not complete; restarting");

@@ -2,7 +2,7 @@
 
 RustRGB is a bare-metal Rust firmware for revision 3 of the original ESP32 with 4 MB of flash. It controls a single solid GRBW LED strip with a local web interface and Alexa compatibility.
 
-The firmware defaults to 270 LEDs on GPIO 16. Settings controls Wi-Fi, the Alexa device name, LED count, the current limit, the strip’s white LED temperature, and OTA updates. Power, color, and brightness changes sweep inward from the strip ends over five seconds.
+The firmware defaults to 270 LEDs on GPIO 16. Settings controls Wi-Fi, the Alexa device name, LED count, the current limit, the strip’s white LED temperature, and OTA updates. Power, color, and brightness changes sweep inward from the strip ends over five seconds and target 60 frames per second.
 
 The Light page previews edits as you make them. It applies changes when you release a slider, choose a color, or toggle power. The page reflects Alexa changes while it’s open, and LED strip and Alexa settings save without reloading the page.
 
@@ -10,7 +10,7 @@ RGB colors use WLED Dual. The web interface controls the dedicated white channel
 
 ## Supported LEDs
 
-Use individually addressable **SK6812 RGBW** pixels in **GRBW** order (green, red, blue, white), or compatible pixels with the same 800 kbit/s timing and 32-bit format. Check the datasheet for your exact part to confirm the byte order. The firmware sends one data stream on GPIO 16 with a dedicated white channel. Set the strip length in Settings from 1 to 600 pixels. [SK6812 RGBW specifications](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf)
+Use individually addressable **SK6812 RGBW** pixels in **GRBW** order (green, red, blue, white), or compatible pixels with the same 800 kbit/s timing and 32-bit format. Check the datasheet for your exact part to confirm the byte order. The firmware sends one RGBW data stream on GPIO 16. Set the strip length in Settings from 1 to 387 pixels. [SK6812 RGBW specifications](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf)
 
 ## Build and test
 

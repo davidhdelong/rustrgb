@@ -6,7 +6,7 @@ use embedded_storage::nor_flash::NorFlash;
 use serde::{Deserialize, Serialize};
 
 use crate::light::default_current_limit_ma;
-use crate::light::{MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
+use crate::light::{LEGACY_MAX_PIXELS, MAX_CURRENT_LIMIT_MA, MAX_PIXELS};
 use crate::{NAME, PIXELS, white_temperature::valid_white_kelvin};
 
 #[cfg(target_os = "none")]
@@ -125,9 +125,10 @@ impl<F: NorFlash> SettingsStore<F> {
             .max_by_key(|(sequence, _)| *sequence);
         if let Some((sequence, mut settings)) = saved {
             store.sequence = sequence;
-            if !(1..=MAX_PIXELS).contains(&settings.led_count) {
-                settings.led_count = default_led_count();
-            }
+            settings.led_count = match settings.led_count {
+                1..=LEGACY_MAX_PIXELS => settings.led_count.min(MAX_PIXELS),
+                _ => default_led_count(),
+            };
             if !(1..=MAX_CURRENT_LIMIT_MA).contains(&settings.current_limit_ma) {
                 settings.current_limit_ma = default_current_limit_ma();
             }
@@ -346,6 +347,32 @@ mod tests {
             loaded.white_temperature_kelvin,
             settings.white_temperature_kelvin
         );
+    }
+
+    #[test]
+    fn boot_caps_legacy_led_counts_and_preserves_other_settings() {
+        let (mut store, _) = SettingsStore::open(Flash::new());
+        let mut settings = Settings {
+            wifi: Some(credentials("Saved")),
+            alexa_name: "TV".into(),
+            ..Settings::default()
+        };
+        for (count, expected) in [
+            (270, 270),
+            (MAX_PIXELS, MAX_PIXELS),
+            (MAX_PIXELS + 1, MAX_PIXELS),
+            (LEGACY_MAX_PIXELS, MAX_PIXELS),
+            (LEGACY_MAX_PIXELS + 1, default_led_count()),
+            (0, default_led_count()),
+        ] {
+            settings.led_count = count;
+            store.save(&settings).unwrap();
+            let (reopened, loaded) = SettingsStore::open(store.flash);
+            assert_eq!(loaded.led_count, expected);
+            assert_eq!(loaded.alexa_name, "TV");
+            assert_eq!(loaded.wifi.unwrap().ssid, "Saved");
+            store = reopened;
+        }
     }
 
     #[test]

@@ -1,10 +1,16 @@
 use crate::light::MAX_PIXELS;
 
 pub const DURATION_MS: u64 = 5_000;
+const FRAME_TARGET_US: u64 = 1_000_000u64.div_ceil(60);
+const FRAME_HEADROOM_US: u64 = 1_000;
 const BLEND_MS: u32 = 600;
 const SCALE: u32 = 1_024;
 
 pub type Pixel = [u8; 4];
+
+pub fn frame_interval_us(wire_time_us: u64) -> u64 {
+    FRAME_TARGET_US.max(wire_time_us + FRAME_HEADROOM_US)
+}
 
 pub struct Sweep {
     from: [Pixel; MAX_PIXELS],
@@ -104,6 +110,14 @@ pub fn cap_frame(pixels: &mut [Pixel], budget: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_interval_targets_sixty_fps_when_the_strip_fits() {
+        assert_eq!(frame_interval_us(10_960), 16_667); // 270 pixels
+        assert_eq!(frame_interval_us(15_640), 16_667); // 387 pixels
+        assert_eq!(frame_interval_us(15_680), 16_680); // 388 pixels
+        assert_eq!(frame_interval_us(24_160), 25_160); // 600 pixels on the startup clear
+    }
 
     #[test]
     fn blends_from_both_ends_and_reaches_the_center_at_five_seconds() {

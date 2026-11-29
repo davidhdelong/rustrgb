@@ -7,7 +7,9 @@ pub const DEFAULT_CURRENT_LIMIT_MA: u32 = 2_000;
 #[cfg(any(target_os = "none", test))]
 pub const MAX_CURRENT_LIMIT_MA: u32 = 4_000;
 #[cfg(any(target_os = "none", test))]
-pub const MAX_PIXELS: usize = 600;
+pub const MAX_PIXELS: usize = 387;
+#[cfg(any(target_os = "none", test))]
+pub const LEGACY_MAX_PIXELS: usize = 600;
 const CONTROLLER_MA: u32 = 120;
 const FULL_PIXEL_MA: u32 = 55;
 const COLOR_UNITS_PER_PIXEL: u32 = 4 * 255;
@@ -468,7 +470,7 @@ mod tests {
         assert_eq!(light.wire_pixel(), ([255; 4], 680));
 
         light.set_led_count(MAX_PIXELS);
-        assert_eq!(light.led_count(), 600);
+        assert_eq!(light.led_count(), MAX_PIXELS);
         let (pixel, estimated_ma) = light.wire_pixel();
         assert!(pixel[0] < 27);
         assert!(estimated_ma <= DEFAULT_CURRENT_LIMIT_MA);
