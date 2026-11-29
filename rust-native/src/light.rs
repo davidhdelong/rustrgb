@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{PIXELS, white_temperature};
+use crate::{
+    PIXELS,
+    animation::{FinePixel, PWM_SUBSTEPS},
+    white_temperature,
+};
 
 pub const DEFAULT_CURRENT_LIMIT_MA: u32 = 2_000;
 #[cfg(any(target_os = "none", test))]
@@ -108,9 +112,11 @@ impl Light {
     }
 
     #[cfg(any(target_os = "none", test))]
-    pub(crate) fn visible_color_and_brightness(self) -> Option<([u8; 4], u32)> {
+    pub(crate) fn visible_color_and_brightness<const SUBSTEPS: u16>(
+        self,
+    ) -> Option<(FinePixel, u32)> {
         self.effective_on()
-            .then(|| (self.output_pwm(), self.effective_brightness()))
+            .then(|| (self.output_pwm::<SUBSTEPS>(), self.effective_brightness()))
     }
 
     pub(crate) fn effective_brightness(self) -> u32 {
@@ -254,13 +260,16 @@ impl Light {
         Ok(())
     }
 
-    fn output_pwm(self) -> [u8; 4] {
+    fn output_pwm<const SUBSTEPS: u16>(self) -> FinePixel {
+        let full_scale = 255 * SUBSTEPS;
         if let (Some(native), HueColor::Temperature(mired)) =
             (self.white_temperature_kelvin(), self.hue)
         {
-            return white_temperature::white_pwm(mired, native);
+            return white_temperature::white_pwm(mired, native, full_scale);
         }
-        let [red, green, blue, white] = self.color.map(gamma);
+        let [red, green, blue, white] = self.color.map(|value| {
+            (f32::from(full_scale) * power(f32::from(value) / 255.0, 2.2) + 0.5) as u16
+        });
         let white = if self.color[3] == 0 {
             red.min(green).min(blue)
         } else {
@@ -269,16 +278,28 @@ impl Light {
         [red, green, blue, white]
     }
 
+    fn dimmed_pwm<const SUBSTEPS: u16>(self) -> FinePixel {
+        let [red, green, blue, white] = self.output_pwm::<SUBSTEPS>();
+        let brightness = self.effective_brightness();
+        [green, red, blue, white]
+            .map(|channel| ((u32::from(channel) * brightness + 32_512) / 65_025) as u16)
+    }
+
+    pub(crate) fn fine_wire_pixel(self) -> FinePixel {
+        if self.effective_on() {
+            self.dimmed_pwm::<PWM_SUBSTEPS>()
+        } else {
+            [0; 4]
+        }
+    }
+
     pub fn wire_pixel(self) -> ([u8; 4], u32) {
         let standby_ma = self.standby_ma();
         if !self.effective_on() {
             return ([0; 4], standby_ma);
         }
 
-        let [red, green, blue, white] = self.output_pwm();
-        let brightness = self.effective_brightness();
-        let desired = [green, red, blue, white]
-            .map(|channel| (u32::from(channel) * brightness + 32_512) / 65_025);
+        let desired = self.dimmed_pwm::<1>().map(u32::from);
         let sum: u32 = desired.iter().sum();
         let coefficient = self.led_count as u32 * FULL_PIXEL_MA;
         let budget = self.current_limit_ma.saturating_sub(standby_ma) * COLOR_UNITS_PER_PIXEL;
@@ -300,10 +321,6 @@ pub(crate) fn byte(value: &Value) -> Option<u8> {
     u8::try_from(value.as_u64()?).ok()
 }
 
-fn gamma(value: u8) -> u8 {
-    rounded_byte(255.0 * power(f32::from(value) / 255.0, 2.2))
-}
-
 pub(crate) fn rounded_byte(value: f32) -> u8 {
     (value + 0.5) as u8
 }
@@ -321,6 +338,22 @@ pub(crate) fn power(base: f32, exponent: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fine_gamma_and_brightness_retain_values_below_one_wire_step() {
+        let mut light = Light {
+            on: true,
+            brightness: 255,
+            color: [12, 0, 0, 0],
+            ..Light::default()
+        };
+        assert_eq!(light.wire_pixel().0, [0; 4]);
+        assert_eq!(light.fine_wire_pixel(), [0, 5, 0, 0]);
+        light.brightness = 128;
+        assert_eq!(light.fine_wire_pixel(), [0, 3, 0, 0]);
+        light.on = false;
+        assert_eq!(light.fine_wire_pixel(), [0; 4]);
+    }
 
     #[test]
     fn white_temperature_has_no_effect_on_rgb_or_the_manual_white_channel() {
@@ -348,22 +381,22 @@ mod tests {
             on: true,
             ..Light::default()
         };
-        let initial = light.visible_color_and_brightness();
+        let initial = light.visible_color_and_brightness::<1>();
         light.update_wled(&json!({"bri": 64})).unwrap();
-        let dimmed = light.visible_color_and_brightness();
+        let dimmed = light.visible_color_and_brightness::<1>();
         assert_ne!(dimmed, initial);
 
         light.update_wled(&json!({"seg": {"bri": 96}})).unwrap();
-        let segment_dimmed = light.visible_color_and_brightness();
+        let segment_dimmed = light.visible_color_and_brightness::<1>();
         assert_ne!(segment_dimmed, dimmed);
         light.set_current_limit_ma(900);
-        assert_eq!(light.visible_color_and_brightness(), segment_dimmed);
+        assert_eq!(light.visible_color_and_brightness::<1>(), segment_dimmed);
 
         light.update_wled(&json!({"on": false})).unwrap();
         light
             .update_wled(&json!({"on": false, "bri": 240}))
             .unwrap();
-        assert_eq!(light.visible_color_and_brightness(), None);
+        assert_eq!(light.visible_color_and_brightness::<1>(), None);
     }
 
     #[test]

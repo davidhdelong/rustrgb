@@ -1,5 +1,3 @@
-use crate::light::rounded_byte;
-
 pub const MIN_WHITE_KELVIN: u16 = 2_400;
 pub const MAX_WHITE_KELVIN: u16 = 10_000;
 
@@ -25,9 +23,9 @@ const XYZ_TO_LED: [[f32; 3]; 3] = [
 ];
 const WHITE_LUMINANCE: f32 = 3.0;
 
-pub(crate) fn white_pwm(mired: u16, native_kelvin: u16) -> [u8; 4] {
+pub(crate) fn white_pwm(mired: u16, native_kelvin: u16, full_scale: u16) -> [u16; 4] {
     if mired == mired_from_kelvin(native_kelvin) {
-        return [0, 0, 0, 255];
+        return [0, 0, 0, full_scale];
     }
     let rgb = equivalent_rgb(kelvin_from_mired(mired));
     let native = equivalent_rgb(native_kelvin);
@@ -38,7 +36,7 @@ pub(crate) fn white_pwm(mired: u16, native_kelvin: u16) -> [u8; 4] {
         .fold(1.0f32, |limit, (value, weight)| limit.min(value / weight));
     let [r, g, b] = core::array::from_fn(|i| (rgb[i] - white * native[i]).max(0.0));
     let scale = r.max(g).max(b).max(white).max(1.0);
-    [r, g, b, white].map(|value| rounded_byte(value * 255.0 / scale))
+    [r, g, b, white].map(|value| (value * f32::from(full_scale) / scale + 0.5) as u16)
 }
 
 fn equivalent_rgb(kelvin: u16) -> [f32; 3] {
@@ -82,15 +80,18 @@ mod tests {
     #[test]
     fn native_white_uses_only_the_white_emitter() {
         for kelvin in [2_400, 2_700, 3_000, 4_000, 6_500, 10_000] {
-            assert_eq!(white_pwm(mired_from_kelvin(kelvin), kelvin), [0, 0, 0, 255]);
+            assert_eq!(
+                white_pwm(mired_from_kelvin(kelvin), kelvin, 255),
+                [0, 0, 0, 255]
+            );
         }
     }
 
     #[test]
     fn non_native_requests_mix_rgb_with_white_in_the_expected_direction() {
-        let [red, _, blue, warm_white] = white_pwm(333, 6_500);
+        let [red, _, blue, warm_white] = white_pwm(333, 6_500, 255);
         assert!(red > blue && warm_white > 0);
-        let [red, _, blue, cool_white] = white_pwm(154, 3_000);
+        let [red, _, blue, cool_white] = white_pwm(154, 3_000, 255);
         assert!(blue > red && cool_white > 0);
     }
 }

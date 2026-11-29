@@ -20,6 +20,12 @@ const BURST_END_MS: u32 = 3_700;
 const BURST_EDGE_MS: u32 = 400;
 
 pub type Pixel = [u8; 4];
+pub type FinePixel = [u16; 4];
+pub const PWM_SUBSTEPS: u16 = 16;
+
+pub fn uses_80_fps(led_count: usize, enabled: bool) -> bool {
+    enabled && led_count <= MAX_80_FPS_PIXELS
+}
 
 pub fn wire_time_us(bytes: usize) -> u64 {
     (bytes as u64 * 8_000).div_ceil(u64::from(LED_SPI_KHZ))
@@ -90,20 +96,45 @@ impl Sweep {
     }
 
     pub fn render(&mut self, now_ms: u64, target: Pixel, pixels: &mut [Pixel]) {
+        self.render_samples::<1>(
+            now_ms,
+            target.map(u16::from),
+            pixels.len(),
+            |index, sample| {
+                pixels[index] = sample.map(|value| value as u8);
+            },
+        );
+    }
+
+    pub fn render_fine(&mut self, now_ms: u64, target: FinePixel, pixels: &mut [FinePixel]) {
+        self.render_samples::<PWM_SUBSTEPS>(now_ms, target, pixels.len(), |index, sample| {
+            pixels[index] = sample;
+        });
+    }
+
+    fn render_samples<const SUBSTEPS: u16>(
+        &mut self,
+        now_ms: u64,
+        target: FinePixel,
+        count: usize,
+        mut write: impl FnMut(usize, FinePixel),
+    ) {
         let elapsed = self.started.map(|start| now_ms.saturating_sub(start));
         let Some(elapsed) = elapsed.filter(|elapsed| *elapsed < DURATION_MS) else {
             self.cancel();
-            pixels.fill(target);
+            for index in 0..count {
+                write(index, target);
+            }
             return;
         };
 
         let elapsed = elapsed as u32;
         if self.power_on {
-            self.render_power_on(elapsed, target, pixels);
+            self.render_power_on::<SUBSTEPS>(elapsed, target, count, write);
             return;
         }
-        let last = pixels.len().saturating_sub(1);
-        for (index, pixel) in pixels.iter_mut().enumerate() {
+        let last = count.saturating_sub(1);
+        for index in 0..count {
             let blend = if self.max_distance == 0 {
                 smooth_blend(elapsed, DURATION_MS as u32)
             } else {
@@ -113,27 +144,39 @@ impl Sweep {
                     BLEND_MS,
                 )
             };
-            *pixel = blend_pixel(self.from[index], target, blend);
+            write(
+                index,
+                blend_pixel(scale_pixel::<SUBSTEPS>(self.from[index]), target, blend),
+            );
         }
     }
 
-    fn render_power_on(&self, elapsed: u32, target: Pixel, pixels: &mut [Pixel]) {
-        const WHITE: Pixel = [0, 0, 0, 255];
+    fn render_power_on<const SUBSTEPS: u16>(
+        &self,
+        elapsed: u32,
+        target: FinePixel,
+        count: usize,
+        mut write: impl FnMut(usize, FinePixel),
+    ) {
+        let white = [0, 0, 0, 255 * SUBSTEPS];
         if elapsed >= BURST_END_MS {
             let blend = smooth_blend(elapsed - BURST_END_MS, DURATION_MS as u32 - BURST_END_MS);
-            pixels.fill(blend_pixel(WHITE, target, blend));
+            let sample = blend_pixel(white, target, blend);
+            for index in 0..count {
+                write(index, sample);
+            }
             return;
         }
 
-        let last = pixels.len().saturating_sub(1);
-        for (index, pixel) in pixels.iter_mut().enumerate() {
+        let last = count.saturating_sub(1);
+        for index in 0..count {
             let distance = index.min(last - index);
             let position = u32::from(self.delays_ms[distance]);
-            let rainbow = rainbow_pixel(position);
-            if elapsed < RAINBOW_END_MS {
+            let rainbow = rainbow_pixel::<SUBSTEPS>(position);
+            let sample = if elapsed < RAINBOW_END_MS {
                 let start = position * (RAINBOW_END_MS - RAINBOW_EDGE_MS) / SWEEP_TRAVEL_MS;
                 let blend = smooth_blend(elapsed.saturating_sub(start), RAINBOW_EDGE_MS);
-                *pixel = blend_pixel(self.from[index], rainbow, blend);
+                blend_pixel(scale_pixel::<SUBSTEPS>(self.from[index]), rainbow, blend)
             } else {
                 let from_center = if self.max_distance == 0 {
                     0
@@ -143,13 +186,14 @@ impl Sweep {
                 let travel_ms = BURST_END_MS - RAINBOW_END_MS - BURST_EDGE_MS;
                 let start = RAINBOW_END_MS + from_center * travel_ms / SWEEP_TRAVEL_MS;
                 let blend = smooth_blend(elapsed.saturating_sub(start), BURST_EDGE_MS);
-                *pixel = blend_pixel(rainbow, WHITE, blend);
-            }
+                blend_pixel(rainbow, white, blend)
+            };
+            write(index, sample);
         }
     }
 }
 
-fn rainbow_pixel(position: u32) -> Pixel {
+fn rainbow_pixel<const SUBSTEPS: u16>(position: u32) -> FinePixel {
     // The output buffer is in GRBW order.
     const COLORS: [Pixel; 7] = [
         [0, 165, 0, 0],
@@ -162,14 +206,22 @@ fn rainbow_pixel(position: u32) -> Pixel {
     ];
     let phase = position * (COLORS.len() - 1) as u32 * SCALE / SWEEP_TRAVEL_MS;
     let band = (phase as usize / SCALE as usize).min(COLORS.len() - 2);
-    blend_pixel(COLORS[band], COLORS[band + 1], phase - band as u32 * SCALE)
+    blend_pixel(
+        scale_pixel::<SUBSTEPS>(COLORS[band]),
+        scale_pixel::<SUBSTEPS>(COLORS[band + 1]),
+        phase - band as u32 * SCALE,
+    )
 }
 
-fn blend_pixel(from: Pixel, to: Pixel, blend: u32) -> Pixel {
+fn scale_pixel<const SUBSTEPS: u16>(pixel: Pixel) -> FinePixel {
+    pixel.map(|value| u16::from(value) * SUBSTEPS)
+}
+
+fn blend_pixel(from: FinePixel, to: FinePixel, blend: u32) -> FinePixel {
     core::array::from_fn(|channel| {
         let from = u32::from(from[channel]);
         let to = u32::from(to[channel]);
-        ((from * (SCALE - blend) + to * blend) / SCALE) as u8
+        ((from * (SCALE - blend) + to * blend) / SCALE) as u16
     })
 }
 
@@ -198,6 +250,37 @@ pub fn cap_frame(pixels: &mut [Pixel], budget: u32) -> u32 {
         .sum()
 }
 
+pub fn dither_frame(samples: &[FinePixel], pixels: &mut [Pixel], budget: u32) -> u32 {
+    const SCALE_BITS: u32 = 20;
+    let units = u32::from(PWM_SUBSTEPS);
+    let sum: u32 = samples
+        .iter()
+        .flatten()
+        .map(|&value| u32::from(value))
+        .sum();
+    let fine_budget = budget * units;
+    let scale = if sum > fine_budget {
+        ((u64::from(fine_budget) << SCALE_BITS) / u64::from(sum)) as u32
+    } else {
+        1 << SCALE_BITS
+    };
+
+    // Carry each channel's rounding remainder to the next LED. The same input
+    // always makes the same frame, and rounding never increases the total draw.
+    let mut remainder = [0; 4];
+    let mut channel_sum = 0;
+    for (sample, pixel) in samples.iter().zip(pixels) {
+        for (channel, carry) in remainder.iter_mut().enumerate() {
+            let value = ((u32::from(sample[channel]) * scale) >> SCALE_BITS) + *carry;
+            *carry = value % units;
+            let rounded = value / units;
+            pixel[channel] = rounded as u8;
+            channel_sum += rounded;
+        }
+    }
+    channel_sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +304,9 @@ mod tests {
     #[test]
     fn eighty_fps_requires_room_for_the_frame_and_processing() {
         assert_eq!(MAX_80_FPS_PIXELS, 283);
+        assert!(!uses_80_fps(270, false));
+        assert!(uses_80_fps(283, true));
+        assert!(!uses_80_fps(284, true));
         for (count, interval) in [
             (270, 12_500),
             (283, 12_500),
@@ -232,6 +318,44 @@ mod tests {
                 frame_interval_us(count * BYTES_PER_PIXEL + LATCH_BYTES, true),
                 interval
             );
+        }
+    }
+
+    #[test]
+    fn spatial_dither_preserves_fractional_levels_in_one_stable_frame() {
+        let samples = [[1, 100 * PWM_SUBSTEPS + 4, 0, 255 * PWM_SUBSTEPS]; 16];
+        let mut pixels = [[0; 4]; 16];
+        let sum = dither_frame(&samples, &mut pixels, u32::MAX / 16);
+        assert_eq!(sum, 1 + 1_604 + 4_080);
+        assert_eq!(pixels.iter().filter(|pixel| pixel[0] == 1).count(), 1);
+        assert_eq!(pixels.iter().filter(|pixel| pixel[1] == 101).count(), 4);
+        assert!(pixels.iter().all(|pixel| pixel[2..] == [0, 255]));
+        let mut next = [[0; 4]; 16];
+        assert_eq!(dither_frame(&samples, &mut next, u32::MAX / 16), sum);
+        assert_eq!(next, pixels);
+    }
+
+    #[test]
+    fn dithered_animations_keep_fractional_color_and_respect_frame_budget() {
+        let mut sweep = Sweep::new();
+        let start = [[0; 4]; MAX_80_FPS_PIXELS];
+        let target = [0, 5, 0, 0];
+        let mut fine = [[0; 4]; MAX_80_FPS_PIXELS];
+        let mut output = [[0; 4]; MAX_80_FPS_PIXELS];
+        for power_on in [false, true] {
+            if power_on {
+                sweep.start_power_on(&start, 0);
+            } else {
+                sweep.start(&start, 0);
+            }
+            for now in (0..=DURATION_MS).step_by(13) {
+                sweep.render_fine(now, target, &mut fine);
+                assert!(dither_frame(&fine, &mut output, 9_001) <= 9_001);
+            }
+            sweep.render_fine(DURATION_MS, target, &mut fine);
+            assert_eq!(fine, [target; MAX_80_FPS_PIXELS]);
+            assert_eq!(dither_frame(&fine, &mut output, 9_001), 88);
+            assert!(!sweep.is_active());
         }
     }
 
@@ -375,9 +499,9 @@ mod tests {
         let mut frame = [bright; 5];
         let mut sweep = Sweep::new();
 
-        let previous = light.visible_color_and_brightness();
+        let previous = light.visible_color_and_brightness::<1>();
         light.update_wled(&json!({"bri": 60})).unwrap();
-        assert_ne!(light.visible_color_and_brightness(), previous);
+        assert_ne!(light.visible_color_and_brightness::<1>(), previous);
         let dim = light.wire_pixel().0;
         sweep.start(&frame, 0);
         sweep.render(300, dim, &mut frame);

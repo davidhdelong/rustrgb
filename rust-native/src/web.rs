@@ -19,7 +19,9 @@ use httparse::{EMPTY_HEADER, Request};
 use serde_json::{Value, json};
 
 use crate::{
-    AP_IP, NAME, http_origin,
+    AP_IP, NAME,
+    animation::uses_80_fps,
+    http_origin,
     hue::Bridge,
     light::{Light, LightControls, MAX_CURRENT_LIMIT_MA, MAX_PIXELS},
     settings::{Credentials, SaveError, Settings, Store},
@@ -572,16 +574,21 @@ async fn exchange(
             ),
             ("GET", "/json/eff") if !setup => json_reply(200, json!(["Solid"])),
             ("GET", "/json/pal") if !setup => json_reply(200, json!(["Default"])),
-            ("GET", "/json/settings") if !setup => json_reply(
-                200,
-                json!({
-                    "alexa_name": settings.alexa_name, "ssid":settings.wifi.as_ref().map(|w| &w.ssid),
-                    "uptime":startup.elapsed().as_secs(), "ip":ip.to_string(), "wifi_status": wifi_status,
-                    "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma,
-                    "white_temperature_kelvin":settings.white_temperature_kelvin,
-                    "animation_80_fps":settings.animation_80_fps
-                }),
-            ),
+            ("GET", "/json/settings") if !setup => {
+                let fast = uses_80_fps(settings.led_count, settings.animation_80_fps);
+                json_reply(
+                    200,
+                    json!({
+                        "alexa_name": settings.alexa_name, "ssid":settings.wifi.as_ref().map(|w| &w.ssid),
+                        "uptime":startup.elapsed().as_secs(), "ip":ip.to_string(), "wifi_status": wifi_status,
+                        "led_count":settings.led_count, "current_limit_ma":settings.current_limit_ma,
+                        "white_temperature_kelvin":settings.white_temperature_kelvin,
+                        "animation_80_fps":settings.animation_80_fps,
+                        "animation_target_fps":if fast { 80 } else { 60 },
+                        "color_processing_bits":if fast { 12 } else { 8 }
+                    }),
+                )
+            }
             ("POST", "/json" | "/json/state")
                 if !setup && content.starts_with("application/json") =>
             {

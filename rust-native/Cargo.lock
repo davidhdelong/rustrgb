@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "wled-solid-native"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "crc",
  "edge-dhcp",

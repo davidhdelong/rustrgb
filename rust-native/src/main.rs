@@ -53,8 +53,8 @@ mod web_ui;
 mod white_temperature;
 
 use animation::{
-    BYTES_PER_PIXEL, LATCH_BYTES, LED_SPI_KHZ, Pixel, Sweep, cap_frame, frame_interval_us,
-    wire_time_us,
+    BYTES_PER_PIXEL, LATCH_BYTES, LED_SPI_KHZ, MAX_80_FPS_PIXELS, PWM_SUBSTEPS, Pixel, Sweep,
+    cap_frame, dither_frame, frame_interval_us, uses_80_fps, wire_time_us,
 };
 use hue::Bridge;
 use light::{LEGACY_MAX_PIXELS, Light, MAX_PIXELS};
@@ -266,7 +266,10 @@ async fn main(spawner: Spawner) -> ! {
             let mut displayed_count = LEGACY_MAX_PIXELS;
             let mut commanded = initial_light;
             let mut target = initial_light.wire_pixel().0;
+            let mut fine_target = [0; 4];
+            let mut dithering = false;
             let mut next_frame = [[0; 4]; MAX_PIXELS];
+            let mut fine_frame = [[0; 4]; MAX_80_FPS_PIXELS];
             let mut retry_frame = true;
             let mut output = output;
             loop {
@@ -284,26 +287,47 @@ async fn main(spawner: Spawner) -> ! {
                 let requested = *light.borrow();
                 let count = requested.led_count();
                 let frame_bytes = count.max(displayed_count) * BYTES_PER_PIXEL + LATCH_BYTES;
-                if requested != commanded || sweep.is_active() || retry_frame {
+                let fast = uses_80_fps(count, animation_80_fps.get());
+                let changed = requested != commanded;
+                if changed || fast != dithering || sweep.is_active() || retry_frame {
                     let now_ms = frame_start.as_millis();
                     if count != commanded.led_count() || count != displayed_count {
                         sweep.cancel();
                     } else if requested.effective_on() && !commanded.effective_on() {
                         sweep.start_power_on(&displayed[..count], now_ms);
-                    } else if requested != commanded
-                        && requested.visible_color_and_brightness()
-                            != commanded.visible_color_and_brightness()
+                    } else if changed
                         && !(requested.effective_on() && sweep.can_update_power_on_target(now_ms))
                     {
-                        sweep.start(&displayed[..count], now_ms);
+                        let visible_change = if fast {
+                            requested.visible_color_and_brightness::<PWM_SUBSTEPS>()
+                                != commanded.visible_color_and_brightness::<PWM_SUBSTEPS>()
+                        } else {
+                            requested.visible_color_and_brightness::<1>()
+                                != commanded.visible_color_and_brightness::<1>()
+                        };
+                        if visible_change {
+                            sweep.start(&displayed[..count], now_ms);
+                        }
                     }
-                    if requested != commanded {
+                    if changed || fast != dithering {
                         commanded = requested;
-                        target = requested.wire_pixel().0;
+                        dithering = fast;
+                        if fast {
+                            fine_target = requested.fine_wire_pixel();
+                        } else {
+                            target = requested.wire_pixel().0;
+                        }
                     }
                     let pixels = &mut next_frame[..count];
-                    sweep.render(now_ms, target, pixels);
-                    let channels = cap_frame(pixels, requested.frame_channel_budget());
+                    let budget = requested.frame_channel_budget();
+                    let channels = if fast {
+                        let samples = &mut fine_frame[..count];
+                        sweep.render_fine(now_ms, fine_target, samples);
+                        dither_frame(samples, pixels, budget)
+                    } else {
+                        sweep.render(now_ms, target, pixels);
+                        cap_frame(pixels, budget)
+                    };
                     if retry_frame || count != displayed_count || pixels != &displayed[..count] {
                         // Include the old tail once so removed LEDs latch black.
                         let (returned, result) = send_frame(output, pixels, displayed_count).await;
@@ -324,8 +348,7 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                 }
-                let interval =
-                    Duration::from_micros(frame_interval_us(frame_bytes, animation_80_fps.get()));
+                let interval = Duration::from_micros(frame_interval_us(frame_bytes, fast));
                 Timer::at(frame_start + interval).await;
             }
         },

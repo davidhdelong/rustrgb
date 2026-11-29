@@ -201,7 +201,7 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
 <button class="secondary">Save LED count</button></form>
 <form class="setting-row" data-setting action="/settings/frame-rate" method="post"><div>
 <label class="inline-field"><span>80 FPS animation</span><input class="switch" type="checkbox" name="animation_80_fps" value="1" aria-describedby="frame-rate-help"{fast_checked}></label>
-<p class="hint" id="frame-rate-help">Up to {MAX_80_FPS_PIXELS} LEDs. Longer strips use 60 FPS.</p>
+<p class="hint" id="frame-rate-help">Enables 12-bit color processing and spatial dithering on strips up to {MAX_80_FPS_PIXELS} LEDs. Longer strips use 60 FPS and 8-bit color.</p>
 </div><button class="secondary">Save frame rate</button></form>
 <form class="setting-row" data-setting action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{current}" required></label>
@@ -259,7 +259,9 @@ mod tests {
         let checkbox = r#"name="animation_80_fps" value="1" aria-describedby="frame-rate-help""#;
         let html = settings_page(&settings, Ipv4Addr::LOCALHOST, "");
         assert!(html.contains(&format!("{checkbox}>")));
-        assert!(html.contains("Up to 283 LEDs. Longer strips use 60 FPS."));
+        assert!(html.contains(
+            "spatial dithering on strips up to 283 LEDs. Longer strips use 60 FPS and 8-bit color."
+        ));
         settings.animation_80_fps = true;
         let html = settings_page(&settings, Ipv4Addr::LOCALHOST, "");
         assert!(html.contains(&format!("{checkbox} checked>")));
