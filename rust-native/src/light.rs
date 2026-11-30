@@ -111,6 +111,11 @@ impl Light {
         self.segment_on
     }
 
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn segment_brightness(self) -> u8 {
+        self.segment_brightness
+    }
+
     pub(crate) fn effective_on(self) -> bool {
         self.on && self.segment_on
     }

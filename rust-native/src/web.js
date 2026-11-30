@@ -1,7 +1,9 @@
 (() => {
   const feedback = document.querySelector("[data-feedback]");
   const light = document.querySelector("[data-light]");
-  const preview = document.querySelector("[data-preview]");
+  const uptime = document.querySelector(".live-uptime");
+  const hex = value => value.toString(16).padStart(2, "0");
+  const channels = rgb => [1, 3, 5].map(offset => parseInt(rgb.slice(offset, offset + 2), 16));
 
   function announce(message, error = false, target = feedback) {
     target.textContent = message;
@@ -10,164 +12,308 @@
   }
 
   function request(path, options = {}) {
-    if (typeof AbortSignal.timeout === "function") {
-      options.signal = AbortSignal.timeout(5000);
-    }
+    if (typeof AbortSignal.timeout === "function") options.signal = AbortSignal.timeout(5000);
     return fetch(path, options);
   }
 
+  async function jsonRequest(path, options) {
+    const response = await request(path, options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Controller request failed.");
+    return data;
+  }
+
   function updateUptime(seconds) {
-    const display = document.querySelector(".live-uptime");
+    if (!uptime) return;
     const pad = value => String(value).padStart(2, "0");
-    display.lastElementChild.textContent = [
+    uptime.lastElementChild.textContent = [
       Math.floor(seconds / 86400) + "d",
       pad(Math.floor(seconds / 3600) % 24) + "h",
       pad(Math.floor(seconds / 60) % 60) + "m",
       pad(seconds % 60) + "s",
     ].join(" ");
-    display.hidden = false;
+    uptime.hidden = false;
   }
 
-  let generation = 0;
-  let saving = false;
-  let polling = false;
-  let acceptLightState = () => {};
-
-  if (light) {
-    const fields = ["on", "brightness", "rgb", "white"];
+  function setupDashboard() {
     const input = name => light.elements.namedItem(name);
-    const value = name => name === "on" ? String(Number(input(name).checked)) : input(name).value;
-    const edits = new Map();
-    const previewState = preview.querySelector("[data-power]");
-    const swatch = preview.querySelector("[data-swatch]");
-    const colorLabel = preview.querySelector("[data-rgb]");
-    const whiteLabel = preview.querySelector("[data-white]");
+    const preview = light.querySelector("[data-preview]");
+    const power = light.querySelector("[data-power-button]");
     const brightnessLabel = light.querySelector("[data-brightness]");
-    const apply = light.querySelector("button");
-    let timer;
-    let segmentOn = preview.dataset.segmentOn === "true";
-    let baseline = Object.fromEntries(fields.map(name => [name, input("shown_" + name).value]));
-    baseline.rgb = baseline.rgb.toLowerCase();
-
-    function renderPreview() {
-      const color = value("rgb");
-      const white = Number(value("white"));
-      const on = value("on") === "1" && segmentOn;
-      const rgb = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16));
-      const glow = rgb.map(channel => Math.round(channel + (255 - channel) * white / 255));
-      const level = Math.max(...rgb, white) * Number(value("brightness")) / (255 * 255);
-      preview.style.setProperty("--preview", on ? "rgb(" + glow.join(" ") + ")" : "#252c3a");
-      preview.style.setProperty("--glow-opacity", on ? Math.sqrt(level) * 0.7 : 0.35);
-      swatch.style.setProperty("--swatch", color);
-      colorLabel.textContent = color.toUpperCase();
-      whiteLabel.textContent = "White " + white + "/255";
-      brightnessLabel.textContent = Math.round(Number(value("brightness")) * 100 / 255) + "%";
-      previewState.textContent = on ? "On" : "Off";
+    const whiteLabel = light.querySelector("[data-white]");
+    const colorLabel = light.querySelector("[data-rgb]");
+    const presetLabel = light.querySelector("[data-active-preset]");
+    const powerLabel = light.querySelector("[data-power]");
+    const fine = light.querySelector("[data-fine-tune]");
+    const prefsKey = "rustrgb-light-looks-v1";
+    const presets = new Map([...light.querySelectorAll("[data-preset]")].map(button => {
+      const [rgb, white] = button.dataset.rgbw.split(",");
+      return [button.dataset.preset, {
+        button, rgb, white: Number(white), title: button.dataset.title,
+        brightness: Math.round(Number(button.dataset.percent) * 255 / 100),
+      }];
+    }));
+    let prefs;
+    try {
+      prefs = JSON.parse(localStorage.getItem(prefsKey));
+    } catch {
+      // Controls also work with storage disabled.
+    }
+    const remembered = Object.fromEntries([...presets].map(([id, preset]) => {
+      const saved = prefs?.brightness?.[id];
+      return [id, Number.isInteger(saved) && saved >= 1 && saved <= 255 ? saved : preset.brightness];
+    }));
+    let confirmed = {
+      on: input("shown_on").value === "1",
+      segmentOn: preview.dataset.segmentOn === "true",
+      segmentBrightness: Number(preview.dataset.segmentBrightness),
+      brightness: Number(input("shown_brightness").value),
+      rgb: input("shown_rgb").value.toLowerCase(),
+      white: Number(input("shown_white").value),
+    };
+    const matchesPreset = (id, state) => {
+      const preset = presets.get(id);
+      return !!preset && state.segmentBrightness === 255 && state.rgb === preset.rgb &&
+        state.white === preset.white;
+    };
+    const matches = [...presets.keys()].filter(id =>
+      matchesPreset(id, confirmed) && remembered[id] === confirmed.brightness
+    );
+    if (prefs?.active === "custom" || matchesPreset(prefs?.active, confirmed)) {
+      confirmed.label = prefs.active;
+    } else {
+      confirmed.label = matches.length === 1 ? matches[0] : "custom";
     }
 
-    acceptLightState = (state, sent = new Map()) => {
+    let draft = {};
+    let pending = {};
+    let sent;
+    let timer;
+    let revision = 0;
+    let polling = false;
+    let error;
+    const view = () => ({...confirmed, ...sent, ...pending, ...draft});
+    const on = state => state.on && state.segmentOn;
+
+    function savePreferences() {
+      try {
+        localStorage.setItem(prefsKey, JSON.stringify({active: confirmed.label, brightness: remembered}));
+      } catch {
+        // Keep preferences for this page even without persistent storage.
+      }
+    }
+
+    function render() {
+      const state = view();
+      const toPwm = channel => (channel / 255) ** 2.2;
+      const rgb = channels(state.rgb).map(toPwm);
+      const white = state.white ? toPwm(state.white) : Math.min(...rgb);
+      const color = rgb.map((channel, index) => channel + white * [1, .96, .9][index]);
+      const peak = Math.max(...color);
+      const level = Math.min(peak, 1) * state.brightness * state.segmentBrightness / (255 * 255);
+      const lit = on(state);
+      preview.style.setProperty("--glow-rgb", color.map(channel =>
+        Math.round(255 * (channel / Math.max(1, peak)) ** (1 / 2.2))).join(", "));
+      preview.style.setProperty("--glow-opacity", lit ? Math.sqrt(level) : 0);
+      power.setAttribute("aria-pressed", String(lit));
+      power.setAttribute("aria-label", lit ? "Turn backlight off" : "Turn backlight on");
+      powerLabel.textContent = lit ? "On" : "Off";
+      presetLabel.textContent = presets.get(state.label)?.title || "Custom";
+      for (const [id, {button}] of presets) button.setAttribute("aria-pressed", String(id === state.label));
+
+      input("on").value = Number(state.on);
+      for (const field of ["brightness", "rgb", "white"]) {
+        if (input(field).value !== String(state[field])) input(field).value = state[field];
+      }
+      const percent = Math.round(state.brightness * 100 / 255) + "%";
+      brightnessLabel.textContent = percent;
+      input("brightness").setAttribute("aria-valuetext", percent);
+      input("brightness").style.setProperty("--fill", percent);
+      colorLabel.textContent = state.rgb.toUpperCase();
+      whiteLabel.textContent = state.white + " / 255";
+      input("white").setAttribute("aria-valuetext", state.white + " out of 255");
+      input("white").style.setProperty("--fill", state.white * 100 / 255 + "%");
+    }
+
+    function accept(state, patch) {
       const segment = state.seg[0];
       const [red, green, blue, white] = segment.col[0];
-      const hex = channel => channel.toString(16).padStart(2, "0");
-      baseline = {
-        on: String(Number(state.on)),
-        brightness: String(state.bri),
-        rgb: "#" + hex(red) + hex(green) + hex(blue),
-        white: String(white),
+      const incoming = {
+        on: state.on, segmentOn: segment.on, segmentBrightness: segment.bri,
+        brightness: state.bri, rgb: "#" + hex(red) + hex(green) + hex(blue), white,
       };
-      segmentOn = segment.on;
-      for (const name of fields) {
-        if (sent.has(name) && edits.get(name) === sent.get(name)) edits.delete(name);
-        input("shown_" + name).value = baseline[name];
-        if (edits.has(name)) continue;
-        if (name === "on") input(name).checked = baseline[name] === "1";
-        else input(name).value = baseline[name];
+      const applied = patch && Object.keys(patch).every(key =>
+        key === "label" || patch[key] === incoming[key]);
+      const intended = applied && patch.label ? patch.label : confirmed.label;
+      incoming.label = matchesPreset(intended, incoming) ? intended : "custom";
+      const changedLabel = incoming.label !== confirmed.label;
+      confirmed = incoming;
+      if (changedLabel) savePreferences();
+      for (const field of ["on", "brightness", "rgb", "white"]) {
+        input("shown_" + field).value = field === "on" ? Number(confirmed.on) : confirmed[field];
       }
-      renderPreview();
-    };
+      render();
+    }
+
+    function writeLight(patch) {
+      const next = {...confirmed, ...patch};
+      const headers = {Accept: "application/json"};
+      if ("on" in patch) {
+        // A single state update can power on a disabled segment and restore its look.
+        const state = {v: true, on: next.on};
+        if ("brightness" in patch) state.bri = next.brightness;
+        const seg = {};
+        if ("segmentOn" in patch) seg.on = next.segmentOn;
+        if ("segmentBrightness" in patch) seg.bri = next.segmentBrightness;
+        if ("rgb" in patch || "white" in patch) seg.col = [[...channels(next.rgb), next.white]];
+        if (Object.keys(seg).length) state.seg = {id: 0, ...seg};
+        return jsonRequest("/json/state", {
+          method: "POST", headers: {...headers, "Content-Type": "application/json"}, body: JSON.stringify(state),
+        });
+      }
+      // Existing form snapshots keep unrelated controller changes out of manual edits.
+      const body = new URLSearchParams();
+      for (const field of ["on", "brightness", "rgb", "white"]) {
+        body.set("shown_" + field, field === "on" ? Number(confirmed.on) : confirmed[field]);
+        body.set(field, field === "on" ? Number(next.on) : next[field]);
+      }
+      return jsonRequest("/light", {method: "POST", headers, body});
+    }
 
     async function save() {
-      if (saving) return;
-      const sent = new Map([...edits].filter(([, edit]) => edit.committed));
-      if (!sent.size) return;
-      const body = new URLSearchParams();
-      for (const name of fields) {
-        body.set("shown_" + name, baseline[name]);
-        body.set(name, sent.has(name) ? value(name) : baseline[name]);
-      }
-
-      saving = true;
-      generation++;
-      let succeeded = false;
+      if (sent || !Object.keys(pending).length) return;
+      const patch = pending;
+      pending = {};
+      sent = patch;
+      revision++;
       try {
-        const response = await request("/light", {
-          method: "POST",
-          headers: {Accept: "application/json"},
-          body,
-        });
-        const state = await response.json();
-        if (!response.ok) {
-          announce(state.error || "Could not apply your changes. Try again.", true);
-          apply.hidden = false;
-          return;
-        }
-        acceptLightState(state, sent);
+        const state = await writeLight(patch);
+        sent = null;
+        accept(state, patch);
+        error = undefined;
         announce("");
-        apply.hidden = true;
-        succeeded = true;
       } catch {
-        announce("Could not reach the controller to apply your changes. Try again.", true);
-        apply.hidden = false;
+        error = "write";
+        sent = null;
+        announce("Could not apply the change. Checking the controller’s current state.", true);
+        render();
+        try {
+          // Reserve the write slot during reconciliation so later edits stay queued.
+          sent = {};
+          accept((await jsonRequest("/json")).state, patch);
+          error = "write-reconciled";
+          announce("The change could not be confirmed. Showing the controller’s current state.", true);
+        } catch {
+          announce("Controller unavailable. Showing the last known state.", true);
+        }
       } finally {
-        saving = false;
-        // Only send again if a newer edit arrived while the request was in progress.
-        if (succeeded && [...edits].some(([, edit]) => edit.committed)) queueSave();
+        sent = null;
+        if (Object.keys(pending).length) schedule(0);
       }
     }
 
-    function queueSave() {
+    function schedule(delay) {
       clearTimeout(timer);
-      timer = setTimeout(save, 160);
+      timer = setTimeout(save, delay);
     }
 
-    for (const name of fields) {
-      input(name).addEventListener("input", () => {
-        edits.set(name, {committed: false});
-        renderPreview();
-      });
-      input(name).addEventListener("change", () => {
-        edits.set(name, {committed: true});
-        renderPreview();
-        queueSave();
+    function enqueue(patch, delay = 0) {
+      Object.assign(pending, patch);
+      render();
+      schedule(delay);
+    }
+
+    for (const [id, preset] of presets) {
+      preset.button.addEventListener("click", () => {
+        draft = {};
+        enqueue({
+          on: true, segmentOn: true, segmentBrightness: 255,
+          brightness: remembered[id], rgb: preset.rgb, white: preset.white, label: id,
+        });
       });
     }
+
+    function edit(field, value) {
+      draft[field] = value;
+      if (field !== "brightness") draft.label = "custom";
+      render();
+    }
+
+    function commit(field) {
+      if (!(field in draft)) return;
+      const patch = {[field]: draft[field]};
+      const label = view().label;
+      delete draft[field];
+      if (field === "brightness" && presets.has(label)) {
+        remembered[label] = patch.brightness;
+        savePreferences();
+      } else if (field !== "brightness") {
+        patch.label = "custom";
+        if (!("rgb" in draft) && !("white" in draft)) delete draft.label;
+      }
+      enqueue(patch, 125);
+    }
+
+    for (const field of ["brightness", "rgb", "white"]) {
+      const control = input(field);
+      const read = () => field === "rgb" ? control.value : Number(control.value);
+      control.addEventListener("input", () => edit(field, read()));
+      control.addEventListener("change", () => {
+        if (!(field in draft)) edit(field, read());
+        commit(field);
+      });
+      control.addEventListener("blur", () => commit(field));
+    }
+
     light.addEventListener("submit", event => {
       event.preventDefault();
-      for (const name of fields) {
-        if (edits.has(name) || value(name) !== baseline[name]) edits.set(name, {committed: true});
+      if (event.submitter === power) {
+        const turningOn = !on(view());
+        enqueue(turningOn ? {on: true, segmentOn: true} : {on: false});
+      } else {
+        for (const field of ["brightness", "rgb", "white"]) commit(field);
       }
-      clearTimeout(timer);
-      save();
     });
-    apply.hidden = true;
+
+    async function refresh() {
+      if (document.hidden || polling || sent) return;
+      polling = true;
+      const started = revision;
+      try {
+        const data = await jsonRequest("/json");
+        if (sent || started !== revision) return;
+        accept(data.state);
+        if (error === "connection") {
+          error = undefined;
+          announce("");
+        } else if (error === "write") {
+          error = "write-reconciled";
+          announce("The change could not be confirmed. Showing the controller’s current state.", true);
+        }
+      } catch {
+        if (sent || started !== revision) return;
+        if (error !== "write") error = "connection";
+        announce("Controller unavailable. Showing the last known state.", true);
+      } finally {
+        polling = false;
+      }
+    }
+
+    fine.open = !window.matchMedia("(max-width: 639px)").matches;
+    light.querySelector("[data-presets]").hidden = false;
+    light.querySelector("[data-apply]").hidden = true;
+    render();
+    return refresh;
   }
 
-  async function refresh() {
-    if (document.hidden || polling || saving) return;
-    polling = true;
-    const started = generation;
+  const refresh = light ? setupDashboard() : async () => {
+    if (document.hidden || !uptime) return;
     try {
-      const response = await request(light ? "/json" : "/json/info");
-      if (!response.ok) return;
-      const data = await response.json();
-      if (light && !saving && started === generation) acceptLightState(data.state);
-      updateUptime(light ? data.info.uptime : data.uptime);
+      updateUptime((await jsonRequest("/json/info")).uptime);
     } catch {
-      // Keep the last known state until the next successful poll.
-    } finally {
-      polling = false;
+      // Preserve the last known uptime while reconnecting.
     }
-  }
+  };
 
   for (const form of document.querySelectorAll("[data-setting]")) {
     const status = document.createElement("p");
@@ -182,11 +328,10 @@
       button.disabled = true;
       try {
         const response = await request(form.action, {
-          method: "POST",
-          body: new URLSearchParams(new FormData(form)),
+          method: "POST", body: new URLSearchParams(new FormData(form)),
         });
-        const document = new DOMParser().parseFromString(await response.text(), "text/html");
-        const message = document.querySelector("[role=status]:not([hidden]), main .compact h1");
+        const page = new DOMParser().parseFromString(await response.text(), "text/html");
+        const message = page.querySelector("[role=status]:not([hidden]), main .compact h1");
         announce(message?.textContent || (response.ok ? "Settings saved." : "Could not save settings."), !response.ok, status);
       } catch {
         announce("Could not reach the controller. Try again.", true, status);

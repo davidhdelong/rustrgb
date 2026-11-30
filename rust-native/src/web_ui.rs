@@ -27,30 +27,34 @@ fn escape(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
+const SETTINGS_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9.7 3h4.6l.6 2.6 1.7 1 2.6-.8 2.3 4-2 1.8v2l2 1.8-2.3 4-2.6-.8-1.7 1-.6 2.4H9.7l-.6-2.4-1.7-1-2.6.8-2.3-4 2-1.8v-2l-2-1.8 2.3-4 2.6.8 1.7-1z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+const POWER_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 2v9m4.8-6.6a8.5 8.5 0 1 1-9.6 0"/></svg>"#;
+const CHECK_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 12 4 4 8-8"/></svg>"#;
+const UPTIME: &str = r#"<span class="live-uptime" hidden>Uptime <code></code></span><noscript><iframe title="Controller uptime" src="/uptime"></iframe></noscript>"#;
+
 fn layout(view: View, body: &str) -> String {
-    let name = escape(NAME);
-    let light = if matches!(view, View::Light) {
-        " aria-current=\"page\""
+    let current = r#" aria-current="page""#;
+    let brand_current = if matches!(view, View::Light) {
+        current
     } else {
         ""
     };
-    let settings = if matches!(view, View::Settings) {
-        " aria-current=\"page\""
+    let settings_current = if matches!(view, View::Settings) {
+        current
     } else {
         ""
     };
-    let (navigation, uptime) = if matches!(view, View::Setup) {
-        (String::new(), "")
+    let setup = matches!(view, View::Setup);
+    let name = if setup {
+        escape(NAME)
     } else {
-        (
-            format!(
-                "<nav aria-label=\"Controller\"><a href=\"/\"{light}>Light</a><a href=\"/settings\"{settings}>Settings</a></nav>"
-            ),
-            if matches!(view, View::Light | View::Settings) {
-                r#"<span class="live-uptime" hidden>Uptime <code></code></span><noscript><iframe title="Controller uptime" src="/uptime"></iframe></noscript>"#
-            } else {
-                r#"<iframe title="Controller uptime" src="/uptime"></iframe>"#
-            },
+        "TV Backlight".into()
+    };
+    let navigation = if setup {
+        String::new()
+    } else {
+        format!(
+            r#"<nav aria-label="Controller"><a class="settings-link" href="/settings"{settings_current}>{SETTINGS_ICON}Settings</a></nav>"#
         )
     };
     let version = env!("CARGO_PKG_VERSION");
@@ -64,8 +68,8 @@ fn layout(view: View, body: &str) -> String {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{name}</title><link rel="stylesheet" href="/ui.css?v={version}">{script}</head>
 <body><div class="shell"><header class="topbar">
-<a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>{name}</span></a>{uptime}
-</header>{navigation}<main>{body}</main></div></body></html>"#
+<a class="brand" href="/"{brand_current}>{name}</a>{navigation}
+</header><main>{body}</main></div></body></html>"#
     )
 }
 
@@ -113,7 +117,7 @@ pub(crate) fn uptime_page(seconds: u64) -> String {
     format!(
         r#"<!doctype html><html lang="en"><meta charset="utf-8">
 <meta http-equiv="refresh" content="5">
-<style>html{{color-scheme:dark}}body{{margin:0;color:#adb8c7;font:600 12px/24px system-ui,sans-serif;white-space:nowrap}}span{{color:#eef3f9;font-family:ui-monospace,monospace;margin-inline-start:6px}}</style>
+<style>html{{color-scheme:light}}body{{margin:0;color:#584b43;font:600 12px/24px system-ui,sans-serif;white-space:nowrap}}span{{color:#eef3f9;font-family:ui-monospace,monospace;margin-inline-start:6px}}</style>
 <body>Uptime <span>{}d {:02}h {:02}m {:02}s</span></body></html>"#,
         seconds / 86400,
         seconds / 3600 % 24,
@@ -132,44 +136,125 @@ fn wifi_form(action: &str, ssid: &str) -> String {
     )
 }
 
+struct Preset {
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    percent: u8,
+    rgb: &'static str,
+    white: u8,
+    icon: &'static str,
+}
+
+const PRESETS: [Preset; 4] = [
+    Preset {
+        id: "reference",
+        title: "Reference",
+        description: "Color-critical viewing",
+        percent: 20,
+        rgb: "#000000",
+        white: 255,
+        icon: r#"<path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>"#,
+    },
+    Preset {
+        id: "movie",
+        title: "Movie",
+        description: "Low light for films",
+        percent: 12,
+        rgb: "#000000",
+        white: 255,
+        icon: r#"<path d="M3 11h18v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zm0 0L2 6l18-4 1 5zm3-6 3 4m3-5 3 4m2-5 3 4"/>"#,
+    },
+    Preset {
+        id: "evening",
+        title: "Evening",
+        description: "Warm ambient glow",
+        percent: 8,
+        rgb: "#914b00",
+        white: 235,
+        icon: r#"<path d="M21 14.5A9.5 9.5 0 0 1 9.5 3 9.5 9.5 0 1 0 21 14.5z"/>"#,
+    },
+    Preset {
+        id: "room-light",
+        title: "Room light",
+        description: "Brighter between shows",
+        percent: 45,
+        rgb: "#000000",
+        white: 255,
+        icon: r#"<circle cx="12" cy="12" r="5"/><path d="M12 1.5v3m0 15v3m10.5-10.5h-3m-15 0h-3m18-7.5L17.3 6.7M6.7 17.3l-2.2 2.2m15 0-2.2-2.2M6.7 6.7 4.5 4.5"/>"#,
+    },
+];
+
+fn preset_tiles() -> String {
+    use core::fmt::Write as _;
+    let mut tiles = String::new();
+    for preset in PRESETS {
+        let _ = write!(
+            tiles,
+            r#"<button class="preset" type="button" data-preset="{id}" data-title="{title}" data-percent="{percent}" data-rgbw="{rgb},{white}" aria-pressed="false"><svg class="preset-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{icon}</svg><span class="preset-check" aria-hidden="true">{CHECK_ICON}</span><strong>{title}</strong><span>{description}</span></button>"#,
+            id = preset.id,
+            title = preset.title,
+            description = preset.description,
+            percent = preset.percent,
+            rgb = preset.rgb,
+            white = preset.white,
+            icon = preset.icon,
+        );
+    }
+    tiles
+}
+
 pub(crate) fn controls(light: Light, message: &str) -> String {
     let [r, g, b, w] = light.color;
-    let checked = if light.on { "checked" } else { "" };
     let on = u8::from(light.on);
     let brightness = light.brightness;
     let brightness_percent = (u16::from(brightness) * 100 + 127) / 255;
     let color = format!("#{r:02X}{g:02X}{b:02X}");
     let segment_on = light.segment_on();
-    let state = if light.effective_on() { "On" } else { "Off" };
-    let preview_color = if !light.effective_on() {
-        "#252c3a"
-    } else if [r, g, b] == [0, 0, 0] && w > 0 {
-        "#eff4ff"
-    } else {
-        color.as_str()
+    let segment_brightness = light.segment_brightness();
+    let effective_on = light.effective_on();
+    let state = if effective_on { "On" } else { "Off" };
+    let (glow, opacity) = {
+        let white = if w == 0 { r.min(g).min(b) } else { w };
+        let rgb = [r, g, b].map(|channel| channel.saturating_add(white));
+        let strength = u32::from(*rgb.iter().max().unwrap_or(&0)) * light.effective_brightness();
+        let opacity = if effective_on {
+            strength * 100 / 16_581_375
+        } else {
+            0
+        };
+        (format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]), opacity)
     };
     let message = feedback(message);
+    let presets = preset_tiles();
+    let power_action = if effective_on {
+        "Turn backlight off"
+    } else {
+        "Turn backlight on"
+    };
+    let version = env!("CARGO_PKG_VERSION");
     layout(
         View::Light,
         &format!(
-            r#"<div class="page-title"><h1>Lighting</h1></div>{message}
-<div class="light-grid">
-<section class="scene panel" aria-label="Current light state" data-preview data-segment-on="{segment_on}" style="--preview:{preview_color}">
-<div class="scene-header"><h2>Current light</h2><span class="state"><i aria-hidden="true"></i><span data-power>{state}</span></span></div>
-<div class="scene-display" aria-hidden="true"><div class="screen"></div></div>
-<div class="scene-footer"><span class="swatch" data-swatch style="--swatch:{color}" aria-hidden="true"></span><code data-rgb>{color}</code><span class="muted" data-white>White {w}/255</span></div>
-</section>
-<form class="panel controls stack" data-light method="post" action="/light">
+            r#"{message}<form class="dashboard" data-light method="post" action="/light">
 <input type="hidden" name="shown_on" value="{on}">
 <input type="hidden" name="shown_brightness" value="{brightness}">
 <input type="hidden" name="shown_rgb" value="{color}">
 <input type="hidden" name="shown_white" value="{w}">
-<label class="inline-field"><span>Power</span><input class="switch" type="checkbox" name="on" value="1" {checked}></label>
-<label><span class="field-title">Brightness <span data-brightness aria-hidden="true">{brightness_percent}%</span></span><input type="range" name="brightness" min="1" max="255" value="{brightness}"></label>
-<label class="inline-field"><span>RGB color</span><input type="color" name="rgb" value="{color}"></label>
-<label>White channel<input type="range" name="white" min="0" max="255" value="{w}"></label>
-<button>Apply changes</button>
-</form></div>"#
+<input type="hidden" name="on" value="{on}">
+<section class="scene" data-preview data-segment-on="{segment_on}" data-segment-brightness="{segment_brightness}" style="--glow-rgb:{glow};--glow-opacity:{opacity}%;--room-image:url('/room.webp?v={version}')">
+<div class="screen-wrap" aria-hidden="true"><div class="screen"></div></div>
+<div class="scene-copy"><h1>TV bias lighting</h1><p class="scene-status"><span data-active-preset>Custom</span><span aria-hidden="true"> · </span><span data-power>{state}</span></p>
+<button class="power" type="submit" name="toggle_power" value="1" data-power-button aria-label="{power_action}" aria-pressed="{effective_on}">{POWER_ICON}</button></div>
+</section>
+<div class="brightness-row"><label for="brightness">Brightness</label><input id="brightness" type="range" name="brightness" min="1" max="255" value="{brightness}" aria-valuetext="{brightness_percent}%"><output for="brightness" data-brightness>{brightness_percent}%</output></div>
+<section class="presets" data-presets aria-labelledby="preset-title" hidden><h2 id="preset-title">Presets</h2><div class="preset-grid">{presets}</div></section>
+<details class="fine-tune" data-fine-tune open><summary>Fine-tune</summary><div class="fine-fields">
+<div class="fine-row"><label for="rgb">RGB color</label><div class="color-field"><input id="rgb" type="color" name="rgb" value="{color}"><output for="rgb" data-rgb>{color}</output></div></div>
+<div class="fine-row"><label for="white">White channel</label><div class="white-field"><input id="white" type="range" name="white" min="0" max="255" value="{w}" aria-valuetext="{w} out of 255"><output for="white" data-white>{w} / 255</output></div></div>
+</div></details>
+<button class="apply" type="submit" data-apply>Apply changes</button>
+</form>"#
         ),
     )
 }
@@ -193,7 +278,7 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
     layout(
         View::Settings,
         &format!(
-            r#"<div class="page-title"><h1>Settings</h1><div class="address"><span>Controller IP</span> <code>{ip}</code></div></div>
+            r#"<div class="page-title"><h1>Settings</h1><div class="device-meta">{UPTIME}<div class="address"><span>Controller IP</span> <code>{ip}</code></div></div></div>
 {message}<div class="settings-grid"><div class="settings-column">
 <section class="panel settings-card">
 <h2>LED strip</h2>

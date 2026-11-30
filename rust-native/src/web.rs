@@ -240,6 +240,9 @@ async fn exchange(
     if header("Transfer-Encoding").is_some() {
         return Err(());
     }
+    if method == "GET" && path == "/room.webp" && !setup {
+        return send_bytes(socket, 200, "image/webp", include_bytes!("room.webp")).await;
+    }
     let mut body = Body {
         socket,
         buffered: &head[offset..size],
@@ -556,6 +559,16 @@ async fn exchange(
                 let edited = parse_controls(&values, ["on", "brightness", "rgb", "white"]);
                 let wants_json = header("Accept") == Some("application/json");
                 match (shown, edited) {
+                    (Some(_), Some(_)) if field(&values, "toggle_power") == "1" => {
+                        let mut light = light.borrow_mut();
+                        let on = !light.effective_on();
+                        light.set_hue_power(on);
+                        if wants_json {
+                            json_reply(200, light.wled())
+                        } else {
+                            html(200, controls(*light, ""))
+                        }
+                    }
                     (Some(shown), Some(edited)) => {
                         light.borrow_mut().apply_controls(shown, edited);
                         if wants_json {
@@ -680,6 +693,15 @@ fn restarting() -> Reply {
 }
 
 async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result<(), ()> {
+    send_bytes(socket, code, mime, output.as_bytes()).await
+}
+
+async fn send_bytes(
+    socket: &mut TcpSocket<'_>,
+    code: u16,
+    mime: &str,
+    output: &[u8],
+) -> Result<(), ()> {
     let label = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -689,7 +711,7 @@ async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    let cache_control = if matches!(mime, "text/css" | "text/javascript") {
+    let cache_control = if matches!(mime, "text/css" | "text/javascript" | "image/webp") {
         "public, max-age=86400"
     } else {
         "no-store"
@@ -699,7 +721,7 @@ async fn send(socket: &mut TcpSocket<'_>, (code, mime, output): Reply) -> Result
         output.len()
     );
     socket.write_all(headers.as_bytes()).await.map_err(|_| ())?;
-    socket.write_all(output.as_bytes()).await.map_err(|_| ())
+    socket.write_all(output).await.map_err(|_| ())
 }
 
 fn status(

@@ -4,7 +4,9 @@ RustRGB is a bare-metal Rust firmware for revision 3 of the original ESP32 with 
 
 The firmware defaults to 270 LEDs on GPIO 16. Settings controls Wi-Fi, the Alexa device name, LED count, the total current limit, the estimated current per pixel, the strip’s white LED temperature, and OTA updates. The five-second power-on animation sweeps a rainbow inward, bursts white outward, then fades into the selected color. Power-off, color, and brightness changes sweep inward. Animations target 60 FPS by default. The 80 FPS option also enables 12-bit internal color processing and spatial dithering for strips up to 283 LEDs.
 
-The Light page previews edits as you make them. It applies changes when you release a slider, choose a color, or toggle power. The page reflects Alexa changes while it’s open, and LED strip and Alexa settings save without reloading the page.
+The TV Backlight dashboard previews edits as you make them and follows controller changes from Alexa and WLED clients. It applies changes when you choose a preset, release a slider, choose a color, or toggle power. Each preset remembers its brightness in the current browser. RGB or white-channel edits switch to Custom, and toggling power preserves the current look. Reference is an adjustable starting point for neutral-white SK6812 strips. Its dedicated white channel does not establish calibrated D65.
+
+Settings shows the device uptime. LED strip and Alexa settings save without reloading the page.
 
 RGB colors use WLED Dual. The web interface controls the dedicated white channel’s brightness, and the optional white LED temperature setting helps Alexa mix warm and cool whites. Enter the Kelvin rating of your strip under **Settings → LED strip**.
 
