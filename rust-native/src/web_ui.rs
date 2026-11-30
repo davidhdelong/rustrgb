@@ -215,8 +215,8 @@ pub(crate) fn controls(light: Light, message: &str) -> String {
     let effective_on = light.effective_on();
     let state = if effective_on { "On" } else { "Off" };
     let (glow, opacity) = {
-        let white = if w == 0 { r.min(g).min(b) } else { w };
-        let rgb = [r, g, b].map(|channel| channel.saturating_add(white));
+        // Treat the white emitter as neutral in the initial, pre-script preview.
+        let rgb = [r, g, b].map(|channel| channel.saturating_add(w));
         let strength = u32::from(*rgb.iter().max().unwrap_or(&0)) * light.effective_brightness();
         let opacity = if effective_on {
             strength * 100 / 16_581_375

@@ -107,8 +107,9 @@
       const state = view();
       const toPwm = channel => (channel / 255) ** 2.2;
       const rgb = channels(state.rgb).map(toPwm);
-      const white = state.white ? toPwm(state.white) : Math.min(...rgb);
-      const color = rgb.map((channel, index) => channel + white * [1, .96, .9][index]);
+      const neutral = state.white === 0 ? Math.min(...rgb) : 0;
+      const white = state.white === 0 ? neutral : toPwm(state.white);
+      const color = rgb.map((channel, index) => channel - neutral + white * [1, .96, .9][index]);
       const peak = Math.max(...color);
       const level = Math.min(peak, 1) * state.brightness * state.segmentBrightness / (255 * 255);
       const lit = on(state);

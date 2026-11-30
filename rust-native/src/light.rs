@@ -288,12 +288,13 @@ impl Light {
         let [red, green, blue, white] = self.color.map(|value| {
             (f32::from(full_scale) * power(f32::from(value) / 255.0, 2.2) + 0.5) as u16
         });
-        let white = if self.color[3] == 0 {
-            red.min(green).min(blue)
+        if self.color[3] == 0 {
+            // Transfer the shared RGB intensity to white in PWM space.
+            let neutral = red.min(green).min(blue);
+            [red - neutral, green - neutral, blue - neutral, neutral]
         } else {
-            white
-        };
-        [red, green, blue, white]
+            [red, green, blue, white]
+        }
     }
 
     fn dimmed_pwm<const SUBSTEPS: u16>(self) -> FinePixel {
@@ -500,16 +501,35 @@ mod tests {
     }
 
     #[test]
-    fn dual_white_preserves_rgb_with_automatic_or_explicit_white() {
+    fn automatic_white_replaces_shared_rgb_in_both_output_modes() {
         let mut light = Light {
             on: true,
-            brightness: 32,
+            brightness: 255,
             color: [255, 128, 64, 0],
             ..Light::default()
         };
-        assert_eq!(light.wire_pixel().0, [7, 32, 2, 2]);
+        light.set_led_count(1);
+        assert_eq!(light.wire_pixel().0, [44, 243, 0, 12]);
+        let [green, red, blue, white] = light.fine_wire_pixel();
+        assert_eq!(blue, 0);
+        assert!(white > 0);
+
         light.color[3] = 128;
-        assert_eq!(light.wire_pixel().0, [7, 32, 2, 7]);
+        assert_eq!(light.wire_pixel().0, [56, 255, 12, 56]);
+        assert_eq!(
+            light.fine_wire_pixel()[..3],
+            [green + white, red + white, white]
+        );
+
+        light.color = [255, 255, 0, 0];
+        assert_eq!(light.wire_pixel().0, [255, 255, 0, 0]);
+
+        light.color = [255, 255, 255, 0];
+        assert_eq!(light.wire_pixel().0, [0, 0, 0, 255]);
+        let automatic_white = light.fine_wire_pixel();
+        light.color = [0, 0, 0, 255];
+        assert_eq!(light.wire_pixel().0, [0, 0, 0, 255]);
+        assert_eq!(light.fine_wire_pixel(), automatic_white);
     }
 
     #[test]

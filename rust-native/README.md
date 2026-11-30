@@ -2,7 +2,7 @@
 
 This build targets the ESP32 revision 3 hardware with 4 MB of flash. Its application uses `esp-hal` for GPIO and SPI DMA, `esp-radio` for Wi-Fi, Embassy for TCP/IP, and `esp-storage` for flash. The application and HTTP handlers are Rust with no ESP-IDF application runtime. Espressif's Wi-Fi radio libraries, chip ROM, and second-stage bootloader are vendor components. The embedded web pages use HTML forms, CSS, and a bundled script for live controls.
 
-The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 mA current limit. The output uses 800 kbit/s timing and 32-bit GRBW byte order (green, red, blue, white). The web page controls a single solid RGBW strip and uses the same WLED Dual white-channel behavior. Alexa discovery preserves the original MAC-based identity. Settings lets you change the name Alexa sees, view uptime and the current IP, try a new Wi-Fi network, and upload firmware. The controller tries a new network for up to 40 seconds before reconnecting to the previous Wi-Fi.
+The default setup is 270 SK6812-compatible RGBW pixels on GPIO 16 with a 2,000 mA current limit. The output uses 800 kbit/s timing and 32-bit GRBW byte order (green, red, blue, white). The web page controls a single solid RGBW strip. Alexa discovery preserves the original MAC-based identity. Settings lets you change the name Alexa sees, view uptime and the current IP, try a new Wi-Fi network, and upload firmware. The controller tries a new network for up to 40 seconds before reconnecting to the previous Wi-Fi.
 
 Set the number of connected pixels in **Settings → LED strip**. The default is 270 and the supported range is 1–387 pixels. On upgrade, previously saved counts from 388 to 600 are capped at 387, and the startup frame turns off the remaining pixels.
 
@@ -16,7 +16,9 @@ The Light page previews edits and sends them when you release a slider, choose a
 
 ### White LED temperature
 
-Set **Settings → LED strip → White LED temperature (K)** to the white rating of your strip, from **2400 to 10000 K**. Alexa white-temperature commands use this value to estimate the RGB and white mix. The dedicated White slider still controls white intensity, and regular RGB colors use WLED Dual. The setting is saved across reboots. Leave the temperature blank to use the default white mixes. [SK6812 RGBW datasheet](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf) · [CIE observer data](https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer)
+For regular RGB colors, a white level of zero moves the shared gamma-corrected RGB intensity to the dedicated white LED. A positive white level uses the specified white intensity alongside the original RGB values. Set RGB to `#000000` for dedicated white only.
+
+Set **Settings → LED strip → White LED temperature (K)** to the white rating of your strip, from **2400 to 10000 K**. Alexa white-temperature commands use this value to estimate the RGB and white mix. The setting is saved across reboots. Leave the temperature blank to use the default white mixes. [SK6812 RGBW datasheet](https://www.normandled.com/upload/201805/SK6812RGBX-XX%20Datasheet.pdf) · [CIE observer data](https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer)
 
 ## Install and connect
 

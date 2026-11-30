@@ -8,7 +8,7 @@ The TV Backlight dashboard previews edits as you make them and follows controlle
 
 Settings shows the device uptime. LED strip and Alexa settings save without reloading the page.
 
-RGB colors use WLED Dual. The web interface controls the dedicated white channel’s brightness, and the optional white LED temperature setting helps Alexa mix warm and cool whites. Enter the Kelvin rating of your strip under **Settings → LED strip**.
+With the White channel slider at zero, RGB colors use the dedicated white LED for the intensity shared by red, green, and blue. A positive white level lets you add white manually, even to saturated colors. The optional white LED temperature setting helps Alexa mix warm and cool whites. Enter the Kelvin rating of your strip under **Settings → LED strip**.
 
 ## Supported LEDs
 
