@@ -23,6 +23,30 @@ pub type Pixel = [u8; 4];
 pub type FinePixel = [u16; 4];
 pub const PWM_SUBSTEPS: u16 = 16;
 
+// Ranked 1D blue-noise mask optimized offline to reduce clustering of both
+// bright and dark steps. Each row contains all 16 thresholds exactly once.
+#[rustfmt::skip]
+const BLUE_NOISE: [u8; 288] = [
+    10, 5, 15, 0, 9, 6, 12, 2, 8, 14, 4, 11, 1, 13, 7, 3,
+    12, 8, 4, 15, 0, 7, 10, 3, 13, 5, 9, 1, 14, 6, 11, 2,
+    9, 4, 15, 0, 10, 5, 12, 3, 7, 14, 1, 11, 6, 2, 13, 8,
+    4, 11, 0, 15, 7, 3, 12, 8, 1, 14, 5, 9, 2, 13, 6, 10,
+    0, 15, 8, 3, 11, 5, 13, 1, 9, 6, 14, 2, 10, 4, 12, 7,
+    0, 15, 8, 3, 12, 5, 10, 1, 14, 6, 9, 2, 13, 4, 11, 7,
+    0, 14, 6, 10, 2, 12, 4, 8, 15, 1, 7, 11, 3, 13, 5, 9,
+    0, 14, 7, 10, 2, 13, 4, 8, 11, 1, 15, 6, 9, 3, 12, 5,
+    10, 0, 14, 8, 4, 12, 2, 11, 6, 15, 1, 9, 5, 13, 3, 7,
+    11, 0, 14, 4, 8, 12, 3, 7, 15, 1, 9, 5, 13, 2, 10, 6,
+    12, 4, 9, 0, 15, 6, 11, 2, 8, 13, 5, 10, 1, 14, 7, 3,
+    11, 5, 13, 0, 9, 6, 15, 2, 10, 4, 12, 7, 1, 14, 8, 3,
+    11, 6, 0, 15, 8, 3, 12, 5, 10, 1, 14, 7, 4, 13, 2, 9,
+    6, 15, 0, 11, 7, 3, 13, 5, 10, 1, 14, 8, 4, 12, 9, 2,
+    15, 6, 10, 0, 12, 4, 8, 14, 2, 7, 11, 1, 13, 5, 9, 3,
+    15, 7, 0, 12, 5, 9, 2, 14, 4, 10, 6, 13, 1, 8, 11, 3,
+    8, 15, 4, 11, 0, 7, 13, 3, 9, 5, 14, 1, 10, 6, 12, 2,
+    9, 5, 15, 0, 11, 8, 3, 13, 6, 10, 1, 14, 4, 7, 12, 2,
+];
+
 pub fn uses_80_fps(led_count: usize, enabled: bool) -> bool {
     enabled && led_count <= MAX_80_FPS_PIXELS
 }
@@ -258,27 +282,50 @@ pub fn dither_frame(samples: &[FinePixel], pixels: &mut [Pixel], budget: u32) ->
         .flatten()
         .map(|&value| u32::from(value))
         .sum();
-    let fine_budget = budget * units;
+    let fine_budget = budget.saturating_mul(units);
     let scale = if sum > fine_budget {
         ((u64::from(fine_budget) << SCALE_BITS) / u64::from(sum)) as u32
     } else {
         1 << SCALE_BITS
     };
 
-    // Carry each channel's rounding remainder to the next LED. The same input
-    // always makes the same frame, and rounding never increases the total draw.
-    let mut remainder = [0; 4];
+    // Share the threshold across channels so neutral pixels round together.
+    let mut round_ups = 0;
     let mut channel_sum = 0;
-    for (sample, pixel) in samples.iter().zip(pixels) {
-        for (channel, carry) in remainder.iter_mut().enumerate() {
-            let value = ((u32::from(sample[channel]) * scale) >> SCALE_BITS) + *carry;
-            *carry = value % units;
-            let rounded = value / units;
-            pixel[channel] = rounded as u8;
+    for ((sample, pixel), &rank) in samples
+        .iter()
+        .zip(pixels.iter_mut())
+        .zip(BLUE_NOISE.iter().cycle())
+    {
+        let offset = units - 1 - u32::from(rank);
+        for (&sample, output) in sample.iter().zip(pixel) {
+            let value = (u32::from(sample) * scale) >> SCALE_BITS;
+            let rounded = (value + offset) / units;
+            round_ups += rounded - value / units;
+            *output = rounded as u8;
             channel_sum += rounded;
         }
     }
-    channel_sum
+
+    let excess = channel_sum.saturating_sub(budget);
+    if excess == 0 {
+        return channel_sum;
+    }
+
+    // Floors alone always fit the budget. Spread any necessary reductions over
+    // the rounded-up channels while leaving whole PWM steps untouched.
+    let mut spread = round_ups / 2;
+    for (&sample, output) in samples.iter().flatten().zip(pixels.iter_mut().flatten()) {
+        let value = (u32::from(sample) * scale) >> SCALE_BITS;
+        if u32::from(*output) * units > value {
+            spread += excess;
+            if spread >= round_ups {
+                spread -= round_ups;
+                *output -= 1;
+            }
+        }
+    }
+    budget
 }
 
 #[cfg(test)]
@@ -333,6 +380,50 @@ mod tests {
         let mut next = [[0; 4]; 16];
         assert_eq!(dither_frame(&samples, &mut next, u32::MAX / 16), sum);
         assert_eq!(next, pixels);
+    }
+
+    #[test]
+    fn blue_noise_spreads_fractional_steps_without_a_repeating_tile() {
+        let mut pixels = [[0; 4]; MAX_80_FPS_PIXELS];
+        for fraction in 1..PWM_SUBSTEPS {
+            let samples = [[fraction; 4]; MAX_80_FPS_PIXELS];
+            let sum = dither_frame(&samples, &mut pixels, u32::MAX);
+            let expected = u32::from(fraction) * MAX_80_FPS_PIXELS as u32;
+            assert!((sum * u32::from(PWM_SUBSTEPS)).abs_diff(expected * 4) <= 64);
+            assert!(pixels.iter().all(|pixel| *pixel == [pixel[0]; 4]));
+            for tile in pixels.as_chunks::<16>().0 {
+                assert_eq!(
+                    tile.iter().filter(|pixel| pixel[0] == 1).count(),
+                    usize::from(fraction)
+                );
+            }
+        }
+        dither_frame(&[[4; 4]; MAX_80_FPS_PIXELS], &mut pixels, u32::MAX);
+        let (tiles, _) = pixels.as_chunks::<16>();
+        assert!(tiles[1..].iter().any(|tile| tile != &tiles[0]));
+    }
+
+    #[test]
+    fn blue_noise_removes_only_round_ups_if_the_frame_exceeds_its_budget() {
+        let mut samples = [[0; 4]; 48];
+        let mut pixels = [[0; 4]; 48];
+        for (index, sample) in samples.iter_mut().enumerate() {
+            if BLUE_NOISE[index] == 0 {
+                *sample = [40 * PWM_SUBSTEPS + 1; 4];
+            }
+        }
+        assert_eq!(dither_frame(&samples, &mut pixels, 483), 483);
+        for (index, pixel) in pixels.iter().enumerate() {
+            if BLUE_NOISE[index] == 0 {
+                assert_eq!(
+                    pixel.iter().map(|&value| u32::from(value)).sum::<u32>(),
+                    161
+                );
+                assert!(pixel.iter().all(|&value| (40..=41).contains(&value)));
+            } else {
+                assert_eq!(*pixel, [0; 4]);
+            }
+        }
     }
 
     #[test]
