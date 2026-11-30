@@ -377,7 +377,7 @@ mod tests {
             while elapsed_us < DURATION_MS * 1_000 {
                 sweep.render(elapsed_us / 1_000, target, &mut pixels);
                 assert!(sweep.is_active());
-                let fast = elapsed_us >= 1_000_000 && elapsed_us < 4_000_000;
+                let fast = (1_000_000..4_000_000).contains(&elapsed_us);
                 elapsed_us += frame_interval_us(bytes, fast);
             }
             sweep.render(DURATION_MS, target, &mut pixels);
@@ -546,12 +546,12 @@ mod tests {
             for elapsed in (0..=DURATION_MS).step_by(25) {
                 sweep.render(100 + elapsed, target, &mut frame[..count]);
                 for (index, &pixel) in frame[..count].iter().enumerate() {
-                    let (local_elapsed, duration) = if max_distance == 0 {
-                        (elapsed, DURATION_MS)
-                    } else {
-                        let distance = index.min(last - index) as u64;
-                        let delay = distance * (DURATION_MS - u64::from(BLEND_MS)) / max_distance;
-                        (elapsed.saturating_sub(delay), u64::from(BLEND_MS))
+                    let distance = index.min(last - index) as u64;
+                    let delay =
+                        (distance * (DURATION_MS - u64::from(BLEND_MS))).checked_div(max_distance);
+                    let (local_elapsed, duration) = match delay {
+                        Some(delay) => (elapsed.saturating_sub(delay), u64::from(BLEND_MS)),
+                        None => (elapsed, DURATION_MS),
                     };
                     let scale = u64::from(SCALE);
                     let t = local_elapsed.min(duration) * scale / duration;

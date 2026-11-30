@@ -273,7 +273,7 @@ fn xy_rgb(x: f32, y: f32) -> [u8; 4] {
     let x = x / y.max(0.0001);
     let r = 1.656492 * x - 0.354851 - 0.255038 * z;
     let g = -0.707196 * x + 1.655397 + 0.036152 * z;
-    let b = 0.051713 * x - 0.121364 + 1.011530 * z;
+    let b = 0.051713 * x - 0.121364 + 1.011_53 * z;
     let max = 1.0f32.max(r).max(g).max(b);
     let [r, g, b] = [r, g, b].map(|value| {
         let value = (value / max).clamp(0.0, 1.0);

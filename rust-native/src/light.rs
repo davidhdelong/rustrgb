@@ -427,11 +427,13 @@ mod tests {
 
     #[test]
     fn dim_explicit_white_does_not_reenable_automatic_white() {
-        let mut light = Light::default();
-        light.on = true;
-        light.brightness = 255;
+        let mut light = Light {
+            on: true,
+            brightness: 255,
+            color: [180, 180, 180, 0],
+            ..Light::default()
+        };
         light.set_led_count(1);
-        light.color = [180, 180, 180, 0];
         assert_eq!(light.wire_pixel().0[3], 119);
         for (white, expected) in [(1, 0), (14, 0), (15, 1)] {
             light.color[3] = white;
