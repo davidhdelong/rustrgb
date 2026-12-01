@@ -10,7 +10,7 @@ use core::{
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::{join::join3, select::select};
+use embassy_futures::{join::join4, select::select};
 use embassy_net::{
     Config as NetConfig, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
@@ -42,6 +42,7 @@ use esp_storage::FlashStorage;
 use static_cell::StaticCell;
 
 mod animation;
+mod capture;
 mod http_origin;
 mod hue;
 mod light;
@@ -56,6 +57,7 @@ use animation::{
     BYTES_PER_PIXEL, LATCH_BYTES, LED_SPI_KHZ, MAX_80_FPS_PIXELS, PWM_SUBSTEPS, Pixel, Sweep,
     cap_frame, dither_frame, frame_interval_us, uses_80_fps, wire_time_us,
 };
+use capture::Capture;
 use hue::Bridge;
 use light::{LEGACY_MAX_PIXELS, Light, MAX_PIXELS};
 use settings::{Credentials, SaveError, Store};
@@ -223,6 +225,7 @@ async fn main(spawner: Spawner) -> ! {
     let light = RefCell::new(initial_light);
     let displayed_current_ma = Cell::new(initial_light.frame_current_ma(0));
     let animation_80_fps = Cell::new(settings.animation_80_fps);
+    let capture = RefCell::new(Capture::new(settings.capture_enabled));
     println!("{NAME} firmware {}", env!("CARGO_PKG_VERSION"));
     println!("Firmware update key: {}", settings.update_key);
     if setup {
@@ -231,7 +234,7 @@ async fn main(spawner: Spawner) -> ! {
     }
     let mut pressed = None;
     let clear_wifi = RefCell::new(false);
-    join3(
+    join4(
         async {
             if setup {
                 core::future::pending::<()>().await;
@@ -260,7 +263,23 @@ async fn main(spawner: Spawner) -> ! {
             &clear_wifi,
             &displayed_current_ma,
             &animation_80_fps,
+            &capture,
         ),
+        async {
+            if setup {
+                core::future::pending::<()>().await;
+            } else {
+                loop {
+                    stack.wait_config_up().await;
+                    select(
+                        stack.wait_link_down(),
+                        receive_capture(stack, &light, &capture),
+                    )
+                    .await;
+                    capture.borrow_mut().clear();
+                }
+            }
+        },
         async {
             let mut sweep = Sweep::new();
             // Also clear pixels beyond the new limit after upgrading older installations.
@@ -272,6 +291,7 @@ async fn main(spawner: Spawner) -> ! {
             let mut next_frame = [[0; 4]; MAX_PIXELS];
             let mut fine_frame = [[0; 4]; MAX_80_FPS_PIXELS];
             let mut retry_frame = true;
+            let mut capture_revision = None;
             let mut output = output;
             loop {
                 let frame_start = Instant::now();
@@ -290,9 +310,22 @@ async fn main(spawner: Spawner) -> ! {
                 let frame_bytes = count.max(displayed_count) * BYTES_PER_PIXEL + LATCH_BYTES;
                 let fast = uses_80_fps(count, animation_80_fps.get());
                 let changed = requested != commanded;
-                if changed || fast != dithering || sweep.is_active() || retry_frame {
-                    let now_ms = frame_start.as_millis();
-                    if count != commanded.led_count() || count != displayed_count {
+                let now_ms = frame_start.as_millis();
+                let live = requested
+                    .effective_on()
+                    .then(|| capture.borrow().revision(now_ms, count))
+                    .flatten();
+                if changed
+                    || fast != dithering
+                    || live != capture_revision
+                    || sweep.is_active()
+                    || retry_frame
+                {
+                    if live.is_some()
+                        || capture_revision.is_some()
+                        || count != commanded.led_count()
+                        || count != displayed_count
+                    {
                         sweep.cancel();
                     } else if requested.effective_on() && !commanded.effective_on() {
                         sweep.start_power_on(&displayed[..count], now_ms);
@@ -319,9 +352,15 @@ async fn main(spawner: Spawner) -> ! {
                             target = requested.wire_pixel().0;
                         }
                     }
+                    capture_revision = live;
                     let pixels = &mut next_frame[..count];
                     let budget = requested.frame_channel_budget();
-                    let channels = if fast {
+                    let channels = if live.is_some() {
+                        capture
+                            .borrow()
+                            .render(requested.effective_brightness(), pixels);
+                        cap_frame(pixels, budget)
+                    } else if fast {
                         let samples = &mut fine_frame[..count];
                         sweep.render_fine(now_ms, fine_target, samples);
                         dither_frame(samples, pixels, budget)
@@ -507,6 +546,33 @@ async fn dhcp_task(stack: Stack<'static>) {
         )
         .await;
         Timer::after_millis(300).await;
+    }
+}
+
+async fn receive_capture(
+    stack: Stack<'_>,
+    light: &RefCell<Light>,
+    capture: &RefCell<Capture>,
+) -> ! {
+    use capture::{MAX_DATAGRAM, PORT};
+
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_meta = [];
+    let mut rx = [0; 2 * MAX_DATAGRAM];
+    let mut packet = [0; MAX_DATAGRAM];
+    let mut udp = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut []);
+    while udp.bind(PORT).is_err() {
+        Timer::after_secs(2).await;
+    }
+    loop {
+        if let Ok((len, remote)) = udp.recv_from(&mut packet).await {
+            capture.borrow_mut().receive(
+                &packet[..len],
+                core::net::SocketAddr::new(remote.endpoint.addr.into(), remote.endpoint.port),
+                Instant::now().as_millis(),
+                light.borrow().led_count(),
+            );
+        }
     }
 }
 

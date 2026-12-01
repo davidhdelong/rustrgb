@@ -20,3 +20,14 @@ Use individually addressable **SK6812 RGBW** pixels in **GRBW** order (green, re
 - [Host tests and LAN verification tool](rust-solid/README.md)
 
 This project is derived from [WLED v16.0.1](https://github.com/wled/WLED/tree/v16.0.1) by Christian Schwinne and the WLED contributors. See [LICENSE](LICENSE) for the original copyright notice and EUPL terms.
+
+## Camera capture on Linux
+
+The [RustRGB Camera Capture app](ambilight/app.py) uses a USB or built-in webcam to follow the colors around a TV or monitor. It requires Python 3 with Tkinter and FFmpeg with Video4Linux2 support. [FFmpeg webcam input documentation](https://ffmpeg.org/ffmpeg-devices.html#video4linux2_002c-v4l2)
+
+1. On the controller, open **Settings → LED strip**, enable **Camera capture**, and click **Save capture setting**. Set the controller’s LED count to match the strip and turn the backlight on.
+2. On the laptop, from the repository root, run `python3 ambilight/app.py`. Enter the controller’s local IP or hostname and use **Read from controller** to copy its LED count. If you change strips, enter the new count and click **Save LED count to controller**.
+3. Select the webcam device and click **Start preview**. Click **Select screen** and mark the four visible corners in order from top-left, clockwise. Set the first LED’s corner and the strip direction as seen from in front of the TV.
+4. Click **Start sending**. The controller’s master brightness and current limit still apply. **Stop sending**, loss of the stream, or disabling **Camera capture** returns to the normal light settings. The firmware ignores live colors while the backlight is off.
+
+The app samples screen edges and sends only one set of RGB values per camera frame over UDP port **19447** on your LAN. The controller uses the latest valid frame and drops incomplete, out-of-order, or mismatched frames. At 387 LEDs the UDP payload is 1,173 bytes. Capture is disabled by default. Enable it on a trusted local network. Camera images stay on the laptop.

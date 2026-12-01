@@ -60,6 +60,8 @@ pub struct Settings {
     pub white_temperature_kelvin: Option<u16>,
     #[serde(default)]
     pub animation_80_fps: bool,
+    #[serde(default)]
+    pub capture_enabled: bool,
 }
 
 const fn default_led_count() -> usize {
@@ -78,6 +80,7 @@ impl Default for Settings {
             pixel_current_ma: default_pixel_current_ma(),
             white_temperature_kelvin: None,
             animation_80_fps: false,
+            capture_enabled: false,
         }
     }
 }
@@ -347,6 +350,7 @@ mod tests {
             pixel_current_ma: 80,
             white_temperature_kelvin: Some(4_000),
             animation_80_fps: true,
+            capture_enabled: true,
         };
         store.save(&settings).unwrap();
         store.clear_wifi(&settings).unwrap();
@@ -358,6 +362,7 @@ mod tests {
         assert_eq!(loaded.current_limit_ma, settings.current_limit_ma);
         assert_eq!(loaded.pixel_current_ma, settings.pixel_current_ma);
         assert!(loaded.animation_80_fps);
+        assert!(loaded.capture_enabled);
         assert_eq!(
             loaded.white_temperature_kelvin,
             settings.white_temperature_kelvin
@@ -413,6 +418,7 @@ mod tests {
         let legacy = br#"{"wifi":null,"pending":null,"alexa_name":"Test","update_key":""}"#;
         let mut settings: Settings = serde_json::from_slice(legacy).unwrap();
         assert!(!settings.animation_80_fps);
+        assert!(!settings.capture_enabled);
         let (mut store, _) = SettingsStore::open(Flash::new());
         for enabled in [true, false] {
             settings.animation_80_fps = enabled;

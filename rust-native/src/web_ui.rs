@@ -272,6 +272,11 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
     } else {
         ""
     };
+    let capture_checked = if settings.capture_enabled {
+        " checked"
+    } else {
+        ""
+    };
     let alexa_name = escape(&settings.alexa_name);
     let wifi = wifi_form("Change network", ssid);
     let message = feedback(message);
@@ -289,6 +294,10 @@ pub(crate) fn settings_page(settings: &Settings, ip: Ipv4Addr, message: &str) ->
 <label class="inline-field"><span>80 FPS animation</span><input class="switch" type="checkbox" name="animation_80_fps" value="1" aria-describedby="frame-rate-help"{fast_checked}></label>
 <p class="hint" id="frame-rate-help">Enables 12-bit color processing and spatial dithering on strips up to {MAX_80_FPS_PIXELS} LEDs. Longer strips use 60 FPS and 8-bit color.</p>
 </div><button class="secondary">Save frame rate</button></form>
+<form class="setting-row" data-setting action="/settings/capture" method="post"><div>
+<label class="inline-field"><span>Camera capture</span><input class="switch" type="checkbox" name="capture_enabled" value="1" aria-describedby="capture-help"{capture_checked}></label>
+<p class="hint" id="capture-help">Accept live colors from the laptop on your local network. The normal light settings resume when capture stops.</p>
+</div><button class="secondary">Save capture setting</button></form>
 <form class="setting-row" data-setting action="/settings/current-limit" method="post"><label>Current limit (mA)
 <input type="number" name="current_limit_ma" min="1" max="{MAX_CURRENT_LIMIT_MA}" step="1" value="{current}" required></label>
 <button class="secondary">Save current limit</button></form>
@@ -334,8 +343,9 @@ mod tests {
     #[test]
     fn settings_enable_live_saves_only_for_forms_that_keep_the_connection() {
         let html = settings_page(&Settings::default(), Ipv4Addr::LOCALHOST, "Settings saved.");
-        assert_eq!(html.matches("data-setting action=").count(), 6);
+        assert_eq!(html.matches("data-setting action=").count(), 7);
         assert!(html.contains(r#"name="pixel_current_ma" min="1" max="1000" step="1" value="55""#));
+        assert!(html.contains("data-setting action=\"/settings/capture\""));
         assert!(!html.contains("data-setting action=\"/wifi\""));
         assert!(!html.contains("data-setting action=\"/update\""));
         assert!(html.contains("data-feedback>Settings saved."));

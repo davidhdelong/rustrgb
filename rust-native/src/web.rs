@@ -86,6 +86,7 @@ struct Shared<'a> {
     restart_at: Cell<Option<Instant>>,
     displayed_current_ma: &'a Cell<u32>,
     animation_80_fps: &'a Cell<bool>,
+    capture: &'a RefCell<crate::capture::Capture>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -101,6 +102,7 @@ pub async fn serve(
     clear_wifi: &RefCell<bool>,
     displayed_current_ma: &Cell<u32>,
     animation_80_fps: &Cell<bool>,
+    capture: &RefCell<crate::capture::Capture>,
 ) -> ! {
     let shared = Shared {
         store: RefCell::new(store),
@@ -109,6 +111,7 @@ pub async fn serve(
         restart_at: Cell::new(None),
         displayed_current_ma,
         animation_80_fps,
+        capture,
     };
     let mut confirmation = update::BootConfirmation::new(startup);
     join(
@@ -439,6 +442,40 @@ async fn exchange(
                     )
                 }
             }
+            ("POST", "/settings/capture") if !setup && form_request => {
+                let enabled = match field(&form(data), "capture_enabled").as_str() {
+                    "1" => Some(true),
+                    "" => Some(false),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    let mut changed = settings.clone();
+                    changed.capture_enabled = enabled;
+                    let saved = if enabled == settings.capture_enabled {
+                        Ok(())
+                    } else {
+                        store.save(&changed)
+                    };
+                    match saved {
+                        Ok(()) => {
+                            **settings = changed;
+                            shared.capture.borrow_mut().set_enabled(enabled);
+                            html(
+                                200,
+                                settings_page(&settings, ip, "Camera capture setting saved."),
+                            )
+                        }
+                        Err(error) => {
+                            save_error_reply(error, "Could not save camera capture setting.", false)
+                        }
+                    }
+                } else {
+                    html(
+                        400,
+                        settings_page(&settings, ip, "Invalid camera capture setting."),
+                    )
+                }
+            }
             ("POST", "/settings/current-limit" | "/settings/pixel-current")
                 if !setup && form_request =>
             {
@@ -622,6 +659,10 @@ async fn exchange(
                         "pixel_current_ma":settings.pixel_current_ma,
                         "white_temperature_kelvin":settings.white_temperature_kelvin,
                         "animation_80_fps":settings.animation_80_fps,
+                        "capture_enabled":settings.capture_enabled,
+                        "capture_active":light.borrow().effective_on() && shared.capture.borrow()
+                            .revision(Instant::now().as_millis(), settings.led_count).is_some(),
+                        "capture_udp_port":crate::capture::PORT,
                         "animation_target_fps":if fast { 80 } else { 60 },
                         "color_processing_bits":if fast { 12 } else { 8 }
                     }),
