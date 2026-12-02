@@ -438,6 +438,13 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
         .collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecodePurpose {
+    Analysis,
+    Background,
+    Original,
+}
+
 pub fn decode(
     config: &Config,
     path: &Path,
@@ -445,9 +452,19 @@ pub fn decode(
     pipeline: &Pipeline,
     seek: Option<f64>,
     limit: Option<f64>,
-    original: bool,
+    purpose: DecodePurpose,
 ) -> Result<Child> {
-    let mut cmd = Command::new(&config.ffmpeg);
+    let original = purpose == DecodePurpose::Original;
+    let mut cmd = if purpose == DecodePurpose::Background
+        && cfg!(target_os = "linux")
+        && Path::new("/usr/bin/nice").is_file()
+    {
+        let mut cmd = Command::new("/usr/bin/nice");
+        cmd.args(["-n", "10", "--"]).arg(&config.ffmpeg);
+        cmd
+    } else {
+        Command::new(&config.ffmpeg)
+    };
     cmd.args([
         "-hide_banner",
         "-nostdin",

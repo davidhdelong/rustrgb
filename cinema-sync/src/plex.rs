@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, RwLock},
@@ -173,6 +174,13 @@ async fn current(client: &reqwest::Client, config: &Config) -> Result<Option<Obs
             .as_str()
             .unwrap_or(&config.plex.client)
             .into(),
+        fire_tv_address: if session["Player"]["product"] == "Plex for Amazon FireTV" {
+            session["Player"]["address"]
+                .as_str()
+                .and_then(|address| address.parse().ok())
+        } else {
+            None
+        },
         position: milliseconds(&session["viewOffset"]),
         duration: milliseconds(&session["duration"]),
         mode,
@@ -201,7 +209,7 @@ fn playback_notification(message: &str, selected: &str) -> bool {
         .any(|event| event["clientIdentifier"] == selected)
 }
 
-pub async fn listen(config: Arc<RwLock<Config>>, wake: Arc<Notify>) {
+pub async fn listen(config: Arc<RwLock<Config>>, wake: Arc<Notify>, healthy: Arc<AtomicBool>) {
     loop {
         let settings = config.read().await.plex.clone();
         if !settings.client.is_empty()
@@ -216,7 +224,10 @@ pub async fn listen(config: Arc<RwLock<Config>>, wake: Arc<Notify>) {
                     token.set_sensitive(true);
                     request.headers_mut().insert("X-Plex-Token", token);
                 }
-                listen_connection(request, &settings, &config, &wake).await;
+                listen_connection(request, &settings, &config, &wake, &healthy).await;
+                if healthy.swap(false, Ordering::Relaxed) {
+                    wake.notify_one();
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -228,8 +239,10 @@ async fn listen_connection(
     settings: &Plex,
     config: &RwLock<Config>,
     wake: &Notify,
+    healthy: &AtomicBool,
 ) {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
     let Ok(Ok((mut socket, _))) = tokio::time::timeout(
         Duration::from_secs(3),
         tokio_tungstenite::connect_async(request),
@@ -238,23 +251,35 @@ async fn listen_connection(
     else {
         return;
     };
+    let mut last_response = Instant::now();
     let mut check = tokio::time::interval(Duration::from_secs(3));
     loop {
         tokio::select! {
             message = socket.next() => {
                 match message {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(message))) => {
+                    Some(Ok(Message::Text(message))) => {
                         if playback_notification(&message, &settings.client) {
                             wake.notify_one();
                         }
                     }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Pong(_))) => {
+                        last_response = Instant::now();
+                        if !healthy.swap(true, Ordering::Relaxed) {
+                            wake.notify_one();
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
             }
             _ = check.tick() => {
-                let current = &config.read().await.plex;
+                let current = config.read().await.plex.clone();
                 if current.url != settings.url || current.token != settings.token || current.client != settings.client {
+                    break;
+                }
+                if last_response.elapsed() > Duration::from_secs(8)
+                    || !matches!(tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Ping(Default::default()))).await, Ok(Ok(())))
+                {
                     break;
                 }
             }
@@ -267,6 +292,7 @@ pub async fn poll(
     client: reqwest::Client,
     player: Player,
     wake: Arc<Notify>,
+    healthy: Arc<AtomicBool>,
 ) {
     loop {
         let config = config.read().await.clone();
@@ -275,7 +301,11 @@ pub async fn poll(
             let next = match current(&client, &config).await {
                 Ok(value) => {
                     if value.is_some() {
-                        seconds = 0.25;
+                        seconds = if healthy.load(Ordering::Relaxed) {
+                            1.0
+                        } else {
+                            0.25
+                        };
                     }
                     Command::Plex(value)
                 }
@@ -302,13 +332,19 @@ mod tests {
     use serde_json::json;
     #[tokio::test]
     async fn websocket_playback_event_wakes_the_poller() -> Result<()> {
-        use futures_util::SinkExt;
+        use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::{accept_async, tungstenite::Message};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
+        let (send_event, send_when_ready) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
             let mut socket = accept_async(stream).await?;
+            let Some(Ok(Message::Ping(payload))) = socket.next().await else {
+                anyhow::bail!("Expected a WebSocket heartbeat");
+            };
+            socket.send(Message::Pong(payload)).await?;
+            send_when_ready.await?;
             let event = json!({"NotificationContainer":{"PlaySessionStateNotification":[
                 {"clientIdentifier":"tv","state":"paused","viewOffset":61768}
             ]}});
@@ -324,7 +360,11 @@ mod tests {
             ..Default::default()
         }));
         let wake = Arc::new(Notify::new());
-        let task = tokio::spawn(listen(config, wake.clone()));
+        let healthy = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(listen(config, wake.clone(), healthy.clone()));
+        tokio::time::timeout(Duration::from_secs(3), wake.notified()).await?;
+        assert!(healthy.load(Ordering::Relaxed));
+        send_event.send(()).unwrap();
         let received = tokio::time::timeout(Duration::from_secs(3), wake.notified()).await;
         task.abort();
         received?;

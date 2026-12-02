@@ -79,7 +79,65 @@ document.querySelectorAll("[data-view]").forEach(tab => tab.addEventListener("cl
         else candidate.removeAttribute("aria-current");
     });
     notice();
+    if (tab.dataset.view === "tracks") run(refreshTracks);
 }));
+
+let savedTracks = [], trackRequest = 0;
+
+async function refreshTracks() {
+    const request = ++trackRequest;
+    const tracks = await api("tracks");
+    if (request !== trackRequest) return;
+    savedTracks = tracks;
+    renderTracks();
+}
+
+function renderTracks() {
+    const search = $("track-search").value.trim().toLowerCase();
+    const results = savedTracks.filter(track => track.filename.toLowerCase().includes(search));
+    const summary = results.length + (results.length === 1 ? " track" : " tracks");
+    $("track-summary").textContent = summary + (search ? " matching" : "") + " · " +
+        bytes(results.reduce((total, track) => total + track.status.bytes, 0));
+    const panel = $("track-library");
+    panel.replaceChildren();
+    if (!results.length) {
+        panel.append(element("p", search ? "No matching tracks." : "Generate a lighting track from the Movies tab.", "muted"));
+        return;
+    }
+    const rows = element("div", null, "rows");
+    for (const track of results) {
+        const row = element("div", null, "row track-row");
+        const title = element("div", null, "file");
+        const [frames, seconds] = track.fps;
+        const details = [seconds ? (frames / seconds).toFixed(2).replace(/\.00$/, "") + " fps" : "", when(track.duration),
+            bytes(track.status.bytes), track.status.generated_at ? new Date(track.status.generated_at * 1000).toLocaleString() : ""];
+        title.append(element("p", track.filename), element("small", details.filter(Boolean).join(" · ")),
+            element("small", track.source, "track-path"));
+        const actions = element("div", null, "toolbar");
+        if (track.selection) {
+            if (track.status.state === "ready") {
+                actions.append(button("Play", () => playing("start", {selection: track.selection})));
+            }
+            actions.append(button("Regenerate", () => {
+                if (confirm("Replace the saved track for " + track.filename + " using the current generation settings?")) {
+                    return generate([track.selection]);
+                }
+            }));
+        }
+        actions.append(button("Delete", async () => {
+            if (!confirm("Delete the saved lighting track for " + track.filename + "?")) return;
+            await api("tracks/" + track.id + "/delete", {});
+            await refreshTracks();
+            notice("Lighting track deleted.");
+        }));
+        row.append(title, badge(track.status.state), actions);
+        rows.append(row);
+    }
+    panel.append(rows);
+}
+
+$("track-search").oninput = renderTracks;
+$("track-refresh").onclick = () => run(refreshTracks);
 
 function fillRoots() {
     $("root").replaceChildren();
@@ -215,7 +273,8 @@ async function refreshJobs() {
     const signature = JSON.stringify(jobs.map(job => [job.id, job.state]));
     if (jobSignature !== signature) {
         jobSignature = signature;
-        if (config) await browse();
+        if (config) await run(browse);
+        if (!$("tracks").hidden) await refreshTracks();
     }
     if ($("jobs").contains(document.activeElement)) return;
     const panel = $("jobs");
@@ -531,7 +590,7 @@ async function refreshPlaying() {
     $("play-info").textContent=[status.filename===status.title?"":status.filename,status.device,status.hdr,
         status.aspect ? status.aspect.toFixed(2) + ":1" : "",
         status.streaming ? status.fps.toFixed(0) + (status.live ? " fps · Live processing" : " fps · Streaming") : status.live ? "Waiting for live lighting" : status.title ? (status.available ? "Track ready" : "Lighting stream inactive") : "",
-        status.owner==="plex" && status.streaming ? Math.round(status.drift_ms) + " ms Plex drift" : "",
+        status.owner==="plex" && status.streaming ? Math.round(status.drift_ms) + " ms Plex drift" + (status.fire_tv_timing ? " · Fire TV timing" : "") : "",
         status.streaming ? offset(status.offset_ms) : ""].filter(Boolean).join(" · ");
     if (!seeking) {
         $("seek").max=status.duration || 1;

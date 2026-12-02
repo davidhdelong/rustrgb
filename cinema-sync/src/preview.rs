@@ -60,7 +60,7 @@ pub async fn inspect(config: &Config, path: &Path, seconds: f64) -> Result<Previ
             &pipeline,
             Some(seek),
             Some(position - seek + 1.15),
-            false,
+            media::DecodePurpose::Analysis,
         )?;
         let diagnostic = tokio::spawn(track::stderr(child.stderr.take().unwrap()));
         let mut output = child
@@ -91,10 +91,17 @@ pub async fn inspect(config: &Config, path: &Path, seconds: f64) -> Result<Previ
         let okay = child.wait().await?.success();
         last = diagnostic.await?;
         if okay && let Some((frame, colors)) = selected {
-            let original =
-                media::decode(config, path, &video, &pipeline, Some(position), None, true)?
-                    .wait_with_output()
-                    .await?;
+            let original = media::decode(
+                config,
+                path,
+                &video,
+                &pipeline,
+                Some(position),
+                None,
+                media::DecodePurpose::Original,
+            )?
+            .wait_with_output()
+            .await?;
             ensure!(
                 original.status.success() && original.stdout.len() == width * height * 3,
                 "Could not decode the original preview frame"
@@ -137,7 +144,15 @@ async fn fixed_crop(
     {
         return Ok((transition.crop, transition.confidence));
     }
-    let mut child = media::decode(config, path, video, pipeline, None, Some(4.0), false)?;
+    let mut child = media::decode(
+        config,
+        path,
+        video,
+        pipeline,
+        None,
+        Some(4.0),
+        media::DecodePurpose::Analysis,
+    )?;
     let diagnostic = tokio::spawn(track::stderr(child.stderr.take().unwrap()));
     let mut output = child
         .stdout

@@ -31,6 +31,7 @@ pub struct Observation {
     pub title: String,
     pub filename: String,
     pub device: String,
+    pub fire_tv_address: Option<std::net::IpAddr>,
     pub path: Option<PathBuf>,
     pub position: f64,
     pub duration: f64,
@@ -47,6 +48,7 @@ pub enum Command {
     Test(String),
     Plex(Option<Observation>),
     PlexError(String),
+    FireTv(std::net::IpAddr, Instant, crate::fire_tv::Sample),
     Configured,
     Shutdown(tokio::sync::oneshot::Sender<()>),
 }
@@ -67,6 +69,7 @@ pub struct Status {
     pub fps: f64,
     pub offset_ms: i64,
     pub drift_ms: i64,
+    pub fire_tv_timing: bool,
     pub colors: Vec<u8>,
     pub error: Option<String>,
 }
@@ -146,6 +149,7 @@ impl Clock {
         observed: Instant,
         now: Instant,
         mode: Mode,
+        prefer_device_clock: bool,
     ) -> Option<(f64, bool)> {
         let mode_changed = self.mode != mode;
         // Plex can return a cached position for several polls while the client
@@ -198,7 +202,11 @@ impl Clock {
                 position_now = predictions[1];
             }
         }
-        let drift = if backward_seek || forward_seek {
+        let seek = backward_seek || forward_seek;
+        let use_plex_clock = !prefer_device_clock || mode_changed || seek;
+        let drift = if !use_plex_clock {
+            position_now - self.at(now)
+        } else if seek {
             let drift = position_now - self.at(now);
             *self = Self::new(position_now, now, mode);
             drift
@@ -209,7 +217,7 @@ impl Clock {
         self.last_plex_report = Some((position, observed));
         Some((
             drift,
-            mode_changed || backward_seek || forward_seek || drift.abs() > 1.5,
+            mode_changed || seek || (use_plex_clock && drift.abs() > 1.5),
         ))
     }
 }
@@ -220,6 +228,8 @@ struct Active {
     mapping: Mapping,
     output: Output,
     clock: Clock,
+    fire_tv_address: Option<std::net::IpAddr>,
+    last_fire_tv: Option<Instant>,
     meta: Status,
     due: Instant,
     last_frame: Option<u64>,
@@ -339,6 +349,8 @@ impl Active {
             mapping,
             output,
             clock,
+            fire_tv_address: obs.and_then(|value| value.fire_tv_address),
+            last_fire_tv: None,
             meta,
             due: now,
             last_frame: None,
@@ -350,6 +362,10 @@ impl Active {
     async fn tick(&mut self, config: &Config) -> Result<bool> {
         let now = Instant::now();
         let at = self.clock.at(now);
+        self.meta.fire_tv_timing = self.clock.mode.moving()
+            && self
+                .last_fire_tv
+                .is_some_and(|sample| now - sample < Duration::from_secs(2));
         if at >= self.meta.duration && self.clock.mode.moving() {
             return Ok(false);
         }
@@ -586,6 +602,22 @@ async fn run(
                             }
                         }
                     }
+                    Command::FireTv(peer, received, sample) if !is_manual=>{
+                        if let Some(value) = active.as_mut()
+                            && value.clock.mode.moving()
+                            && value.fire_tv_address.map(|ip| ip.to_canonical()) == Some(peer)
+                            && let Some(correction) = sample.correction(
+                                &value.meta.title, value.meta.duration, value.clock.at(now),
+                                now.saturating_duration_since(received),
+                            )
+                        {
+                            value.clock.position = value.clock.at(now);
+                            value.clock.anchor = now;
+                            value.clock.adjust_for = 2.0;
+                            value.clock.rate_adjustment = correction / 2.0;
+                            value.last_fire_tv = Some(now);
+                        }
+                    }
                     Command::Plex(observation) if !is_manual=>{
                         errors_since=None;
                         let Some(obs)=observation else {
@@ -602,9 +634,11 @@ async fn run(
                             continue
                         }
                         if plex_path==obs.path && let Some(value)=active.as_mut() {
-                            if let Some((drift, refresh)) = value.clock.follow_plex(obs.position, obs.observed, now, obs.mode) {
+                            let prefer_fire_tv = value.last_fire_tv.is_some_and(|at| now - at < Duration::from_secs(2));
+                            if let Some((drift, refresh)) = value.clock.follow_plex(obs.position, obs.observed, now, obs.mode, prefer_fire_tv) {
                                 value.meta.drift_ms=(drift*1000.0) as i64;
                                 if refresh {
+                                    value.last_fire_tv = None;
                                     if let Some(live) = value.live.as_mut()
                                         && (drift.abs() > 0.5 || (value.last_frame.is_some() && value.meta.seconds > value.clock.at(now)))
                                     {
@@ -679,25 +713,29 @@ mod tests {
     fn plex_clock_advances_between_repeated_positions_and_handles_pause_and_seek() {
         let start = Instant::now();
         let mut clock = Clock::new(30.0, start, Mode::Playing);
-        clock.follow_plex(30.0, start, start, Mode::Playing);
+        clock.follow_plex(30.0, start, start, Mode::Playing, false);
         for seconds in 1..10 {
             let now = start + Duration::from_secs(seconds);
-            assert!(clock.follow_plex(30.0, now, now, Mode::Playing).is_none());
+            assert!(
+                clock
+                    .follow_plex(30.0, now, now, Mode::Playing, false)
+                    .is_none()
+            );
             assert_eq!(clock.at(now), 30.0 + seconds as f64);
         }
         let next = start + Duration::from_secs(10);
         assert_eq!(
-            clock.follow_plex(40.0, next, next, Mode::Playing),
+            clock.follow_plex(40.0, next, next, Mode::Playing, false),
             Some((0.0, false))
         );
         let now = next + Duration::from_secs(1);
         assert_eq!(
-            clock.follow_plex(40.0, now, now, Mode::Paused),
+            clock.follow_plex(40.0, now, now, Mode::Paused, false),
             Some((-1.0, true))
         );
         let seek = now + Duration::from_secs(1);
         assert_eq!(
-            clock.follow_plex(20.0, seek, seek, Mode::Playing),
+            clock.follow_plex(20.0, seek, seek, Mode::Playing, false),
             Some((-20.0, true))
         );
     }
@@ -706,16 +744,16 @@ mod tests {
     fn plex_clock_accounts_for_the_poll_window_between_fresh_reports() {
         let start = Instant::now();
         let mut clock = Clock::new(20.0, start, Mode::Playing);
-        clock.follow_plex(20.0, start, start, Mode::Playing);
+        clock.follow_plex(20.0, start, start, Mode::Playing, false);
         let before = start + Duration::from_millis(9_875);
         assert!(
             clock
-                .follow_plex(20.0, before, before, Mode::Playing)
+                .follow_plex(20.0, before, before, Mode::Playing, false)
                 .is_none()
         );
         let after = start + Duration::from_millis(10_125);
         let (drift, seek) = clock
-            .follow_plex(30.0, after, after, Mode::Playing)
+            .follow_plex(30.0, after, after, Mode::Playing, false)
             .unwrap();
         assert!(drift.abs() < 0.001 && !seek);
         assert_eq!(clock.rate(after), 1.0);
@@ -728,14 +766,40 @@ mod tests {
         for (elapsed, position) in [(0, 30.0), (10, 40.0), (21, 50.0)] {
             let now = start + Duration::from_secs(elapsed);
             let (drift, seek) = clock
-                .follow_plex(position, now, now, Mode::Playing)
+                .follow_plex(position, now, now, Mode::Playing, false)
                 .unwrap();
             assert!(drift.abs() < 0.001 && !seek);
         }
         let now = start + Duration::from_secs(22);
-        let (_, seek) = clock.follow_plex(80.0, now, now, Mode::Playing).unwrap();
+        let (_, seek) = clock
+            .follow_plex(80.0, now, now, Mode::Playing, false)
+            .unwrap();
         assert!(seek);
         assert_eq!(clock.at(now), 80.0);
+    }
+
+    #[test]
+    fn fresh_fire_tv_clock_ignores_plex_jitter_but_plex_still_handles_seeks() {
+        let at = Instant::now();
+        let mut clock = Clock::new(30.0, at, Mode::Playing);
+        clock.follow_plex(30.0, at, at, Mode::Playing, false);
+        let now = at + Duration::from_secs(10);
+        assert!(
+            !clock
+                .follow_plex(39.4, now, now, Mode::Playing, true)
+                .unwrap()
+                .1
+        );
+        assert_eq!(clock.at(now), 40.0);
+        assert_eq!(clock.rate(now), 1.0);
+        let seek = now + Duration::from_secs(1);
+        assert!(
+            clock
+                .follow_plex(90.0, seek, seek, Mode::Playing, true)
+                .unwrap()
+                .1
+        );
+        assert_eq!(clock.at(seek), 90.0);
     }
 
     #[tokio::test]

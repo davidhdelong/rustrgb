@@ -109,10 +109,95 @@ pub async fn metadata(config: &Config, path: &Path) -> Result<Metadata> {
             .context("No generated lighting track")?,
     )?)
 }
+#[derive(Serialize)]
+pub struct LibraryTrack {
+    pub id: String,
+    pub filename: String,
+    pub source: PathBuf,
+    pub fps: [u32; 2],
+    pub duration: f64,
+    pub status: Status,
+    pub selection: Option<crate::library::Selection>,
+}
+
+pub async fn indexed(config: &Config, key: &str) -> Result<Metadata> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid track ID"
+    );
+    let path = config.track_dir.join(format!("{key}.json"));
+    ensure!(
+        fs::symlink_metadata(&path).await?.is_file(),
+        "Invalid track index"
+    );
+    let track: Metadata = serde_json::from_slice(&fs::read(path).await?)?;
+    ensure!(
+        id(&track.source) == key,
+        "Track index does not match the movie"
+    );
+    ensure!(
+        track.data.starts_with(&format!("{key}-")),
+        "Track data does not match the movie"
+    );
+    Ok(track)
+}
+
+pub async fn list(config: &Config) -> Result<Vec<LibraryTrack>> {
+    let mut folder = match fs::read_dir(&config.track_dir).await {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut roots = Vec::new();
+    for (index, root) in config.movie_dirs.iter().enumerate() {
+        if let Ok(root) = fs::canonicalize(root).await {
+            roots.push((index, root));
+        }
+    }
+    let mut tracks = Vec::new();
+    while let Some(entry) = folder.next_entry().await? {
+        let file = entry.file_name();
+        let Some(key) = file.to_str().and_then(|file| file.strip_suffix(".json")) else {
+            continue;
+        };
+        let Ok(track) = indexed(config, key).await else {
+            continue;
+        };
+        let status = inspect_track(config, &track.source, &track).await;
+        let selection = roots.iter().find_map(|(index, root)| {
+            let path = track.source.strip_prefix(root).ok()?;
+            Some(crate::library::Selection {
+                root: *index,
+                path: path.to_path_buf(),
+            })
+        });
+        tracks.push(LibraryTrack {
+            id: key.to_owned(),
+            filename: track.filename,
+            source: track.source,
+            fps: track.fps,
+            duration: track.duration,
+            status,
+            selection,
+        });
+    }
+    tracks.sort_by(|a, b| {
+        a.filename
+            .to_lowercase()
+            .cmp(&b.filename.to_lowercase())
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    Ok(tracks)
+}
+
 pub async fn status(config: &Config, path: &Path) -> Status {
     let Ok(track) = metadata(config, path).await else {
         return Status::missing();
     };
+    inspect_track(config, path, &track).await
+}
+
+async fn inspect_track(config: &Config, path: &Path, track: &Metadata) -> Status {
     let expected = if track.supported() {
         track
             .frames
@@ -238,9 +323,14 @@ pub async fn replace_file(temp: &Path, final_path: &Path) -> Result<()> {
     }
 }
 pub async fn delete(config: &Config, path: &Path) -> Result<()> {
-    let old = metadata(config, path).await?;
+    let old = indexed(config, &id(path)).await?;
+    let binary = old.data_path(config)?;
+    match fs::remove_file(binary).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     fs::remove_file(index(config, path)).await?;
-    let _ = fs::remove_file(old.data_path(config)?).await;
     Ok(())
 }
 pub async fn read_frame(input: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> Result<bool> {
@@ -399,7 +489,15 @@ async fn encode(
 ) -> Result<(u64, Vec<Transition>)> {
     let p = &config.processing;
     let (w, h) = video.dimensions(p.width, p.height);
-    let mut child = media::decode(config, path, video, pipeline, None, None, false)?;
+    let mut child = media::decode(
+        config,
+        path,
+        video,
+        pipeline,
+        None,
+        None,
+        media::DecodePurpose::Background,
+    )?;
     let diagnostics = tokio::spawn(stderr(child.stderr.take().unwrap()));
     let mut input = BufReader::with_capacity(65536, child.stdout.take().unwrap());
     let mut writer = BufWriter::new(File::create(out).await?);
@@ -456,6 +554,7 @@ mod tests {
         fs::create_dir_all(&dir).await?;
         let config = Config {
             track_dir: dir.clone(),
+            movie_dirs: vec![dir.clone()],
             acceleration: crate::config::Acceleration::Software,
             ..Default::default()
         };
@@ -484,6 +583,7 @@ mod tests {
             .status()
             .await?;
         assert!(status.success());
+        let source = source.canonicalize()?;
         let generated = async { prepare(&config, &source, |_| {}).await?.publish().await }.await;
         let result = async {
             let meta = generated?;
@@ -523,6 +623,18 @@ mod tests {
             shortened.set_len(180).await?;
             assert!(Reader::open(&config, &source).await.is_err());
             assert_eq!(crate::track::status(&config, &source).await.state, "failed");
+            drop(shortened);
+            let library = list(&config).await?;
+            assert_eq!(library.len(), 1);
+            assert_eq!(library[0].status.state, "failed");
+            assert_eq!(
+                library[0].selection.as_ref().unwrap().path,
+                Path::new("bars.mkv")
+            );
+            assert!(indexed(&config, "../bars").await.is_err());
+            delete(&config, &source).await?;
+            assert!(list(&config).await?.is_empty());
+            assert!(source.is_file());
             Ok(())
         }
         .await;

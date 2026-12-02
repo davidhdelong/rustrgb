@@ -11,6 +11,7 @@
 <header><div class="shell header"><strong>RustRGB <span>Cinema Sync</span></strong>
 <nav aria-label="Main navigation">
 <button data-view="movies" aria-current="page">Movies</button>
+<button data-view="tracks">Tracks</button>
 <button data-view="processing">Processing</button>
 <button data-view="settings">Settings</button>
 </nav></div></header>
@@ -34,6 +35,11 @@
 <div class="toolbar breadcrumbs" id="breadcrumbs" aria-label="Current folder"></div>
 <label class="inline" id="select-folder" hidden><input type="checkbox" id="select-all"> Select all shown movies</label>
 <div id="browser"></div></section>
+
+<section id="tracks" aria-labelledby="tracks-title" hidden><h1 id="tracks-title">Saved lighting tracks</h1>
+<div class="toolbar"><label class="field">Search tracks<input id="track-search" type="search" placeholder="Search by movie name"></label>
+<button id="track-refresh">Refresh tracks</button></div>
+<p id="track-summary" class="muted" role="status"></p><div id="track-library"></div></section>
 
 <section id="processing" aria-labelledby="processing-title" hidden><h1 id="processing-title">Processing</h1><p id="features" class="muted"></p><div id="jobs"></div></section>
 

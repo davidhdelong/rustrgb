@@ -53,6 +53,8 @@ canvas{display:block;width:100%;height:auto}
 .row+.row,.job+.job{border-top:1px solid var(--line)}
 .row p,.job p{margin:0}
 .row .toolbar{justify-content:flex-end}
+.track-row{grid-template-columns:minmax(0,1fr) minmax(85px,.22fr) auto}
+.track-path{display:block}
 .file{min-width:0;overflow-wrap:anywhere}
 .folder{border-color:transparent;text-align:left;overflow-wrap:anywhere}
 .job{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px 12px;padding:12px}
@@ -73,3 +75,5 @@ summary{cursor:pointer;padding:7px 0;font-weight:700}
 .preview-image{background:#1b1c1d;margin-block:6px}
 @media(max-width:740px){.row{grid-template-columns:24px minmax(0,1fr) auto}.row .toolbar{grid-column:2/-1;justify-content:flex-start}}
 @media(max-width:570px){.playing,.settings-grid,.previews{grid-template-columns:minmax(0,1fr)}.screen{max-width:385px;width:100%;margin:auto}.row{padding:8px}.row .toolbar{gap:5px}.row .toolbar button{padding-inline:7px}.job{grid-template-columns:minmax(0,1fr)}}
+
+@media(max-width:740px){.track-row{grid-template-columns:minmax(0,1fr) auto}.track-row .toolbar{grid-column:1/-1}}

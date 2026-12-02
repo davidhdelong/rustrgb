@@ -109,7 +109,7 @@ async fn decode(
             &pipeline,
             Some(start as f64 / f64::from(settings.fps)),
             None,
-            false,
+            media::DecodePurpose::Analysis,
         )?;
         let diagnostic = tokio::spawn(track::stderr(child.stderr.take().unwrap()));
         let mut output = child

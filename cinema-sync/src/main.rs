@@ -1,4 +1,5 @@
 mod config;
+mod fire_tv;
 mod jobs;
 mod library;
 mod live;
@@ -30,6 +31,7 @@ struct App {
     config: Arc<RwLock<Config>>,
     config_file: PathBuf,
     save: Arc<Mutex<()>>,
+    track_changes: Arc<Mutex<()>>,
     queue: jobs::Queue,
     player: Player,
     client: reqwest::Client,
@@ -77,17 +79,24 @@ async fn main() -> Result<()> {
         .build()?;
     let player = Player::new(config.clone(), client.clone());
     let wake = Arc::new(Notify::new());
+    let plex_socket_healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(plex::poll(
         config.clone(),
         client.clone(),
         player.clone(),
         wake.clone(),
+        plex_socket_healthy.clone(),
     ));
-    tokio::spawn(plex::listen(config.clone(), wake.clone()));
+    tokio::spawn(plex::listen(
+        config.clone(),
+        wake.clone(),
+        plex_socket_healthy,
+    ));
     let app = App {
         config,
         config_file: path,
         save: Arc::new(Mutex::new(())),
+        track_changes: Arc::new(Mutex::new(())),
         player: player.clone(),
         client,
         wake,
@@ -125,41 +134,66 @@ async fn main() -> Result<()> {
         .route("/api/jobs/{id}/cancel", post(cancel))
         .route("/api/jobs/{id}/retry", post(retry))
         .route("/api/track/delete", post(delete_track))
+        .route("/api/tracks", get(list_tracks))
+        .route("/api/tracks/{id}/delete", post(delete_indexed_track))
         .route("/api/controller/test", post(controller))
         .route("/api/plex/clients", post(clients))
         .route(
             "/api/plex/webhook",
             post(webhook).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
+        .route(
+            "/api/fire-tv/timing",
+            post(fire_tv_timing).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/api/playing", get(playing).post(play))
         .with_state(app);
     println!("RustRGB Cinema Sync is listening on {address}");
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(async move {
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{SignalKind, signal};
-                match signal(SignalKind::terminate()) {
-                    Ok(mut terminate) => {
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {},
-                            _ = terminate.recv() => {},
-                        }
-                    }
-                    Err(_) => {
-                        let _ = tokio::signal::ctrl_c().await;
+    axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut terminate) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = terminate.recv() => {},
                     }
                 }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
             }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-            let (done, restored) = tokio::sync::oneshot::channel();
-            if player.send(Command::Shutdown(done)).await.is_ok() {
-                let _ = restored.await;
-            }
-        })
-        .await?;
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+        let (done, restored) = tokio::sync::oneshot::channel();
+        if player.send(Command::Shutdown(done)).await.is_ok() {
+            let _ = restored.await;
+        }
+    })
+    .await?;
     Ok(())
+}
+async fn fire_tv_timing(
+    State(app): State<App>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(sample): Json<fire_tv::Sample>,
+) -> StatusCode {
+    let command = Command::FireTv(
+        peer.ip().to_canonical(),
+        tokio::time::Instant::now(),
+        sample,
+    );
+    if app.player.command.try_send(command).is_ok() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 async fn config_get(State(app): State<App>) -> Api<Config> {
     let mut config = app.config.read().await.clone();
@@ -258,6 +292,7 @@ async fn add_jobs(State(app): State<App>, Json(batch): Json<Batch>) -> Api<Vec<u
     for item in batch.files {
         paths.push(item.resolve(&config, true).await?);
     }
+    let _guard = app.track_changes.lock().await;
     Ok(Json(app.queue.add(config, paths)))
 }
 async fn cancel(State(app): State<App>, Path(id): Path<u64>) -> Api<Value> {
@@ -265,6 +300,7 @@ async fn cancel(State(app): State<App>, Path(id): Path<u64>) -> Api<Value> {
 }
 async fn retry(State(app): State<App>, Path(id): Path<u64>) -> Api<Vec<u64>> {
     let config = app.config.read().await.clone();
+    let _guard = app.track_changes.lock().await;
     Ok(Json(
         app.queue
             .retry(id, config)
@@ -277,10 +313,36 @@ async fn delete_track(
 ) -> Api<Value> {
     let config = app.config.read().await.clone();
     let path = selection.resolve(&config, true).await?;
-    if app.queue.busy(&path) {
+    remove_saved_track(&app, &config, &path).await
+}
+
+async fn list_tracks(State(app): State<App>) -> Api<Vec<track::LibraryTrack>> {
+    let config = app.config.read().await.clone();
+    Ok(Json(track::list(&config).await?))
+}
+
+async fn delete_indexed_track(State(app): State<App>, Path(id): Path<String>) -> Api<Value> {
+    let config = app.config.read().await.clone();
+    let track = track::indexed(&config, &id).await?;
+    remove_saved_track(&app, &config, &track.source).await
+}
+
+async fn remove_saved_track(app: &App, config: &Config, path: &std::path::Path) -> Api<Value> {
+    let _guard = app.track_changes.lock().await;
+    if app.queue.busy(path) {
         return Err(anyhow::anyhow!("Wait for processing to finish").into());
     }
-    track::delete(&config, &path).await?;
+    let playing = app.player.status.read().await;
+    if playing.available
+        && playing.streaming
+        && path
+            .file_name()
+            .is_some_and(|file| file == playing.filename.as_str())
+    {
+        return Err(anyhow::anyhow!("Stop playback before deleting its saved track").into());
+    }
+    drop(playing);
+    track::delete(config, path).await?;
     Ok(Json(json!({"deleted":true})))
 }
 async fn controller(
