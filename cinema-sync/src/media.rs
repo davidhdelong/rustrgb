@@ -271,7 +271,9 @@ pub struct Features {
     pub tonemap: bool,
     pub exposure: bool,
     pub qsv: bool,
+    pub qsv_scale: bool,
     pub vaapi: bool,
+    pub vulkan: bool,
 }
 impl Features {
     pub async fn detect(config: &Config) -> Result<Self> {
@@ -301,7 +303,9 @@ impl Features {
             tonemap: filter("tonemap"),
             exposure: filter("exposure"),
             qsv: hw("qsv"),
+            qsv_scale: filter("scale_qsv"),
             vaapi: hw("vaapi"),
+            vulkan: hw("vulkan"),
         })
     }
 }
@@ -347,6 +351,7 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
     let size = format!("w={w}:h={h}");
     let fps = format!("fps=fps={}:start_time=0:round=near", p.fps);
     let mut choices = vec![];
+    let mut preferred = Vec::new();
     ensure!(features.zscale, "FFmpeg must provide the zscale filter");
     if !hdr {
         choices.push((
@@ -364,7 +369,39 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
             } else {
                 ""
             };
-            choices.push(("BT.2390",note,format!("libplacebo={size}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=bt.2390:gamut_mode=perceptual:apply_dolbyvision=0:format=yuv444p16le,zscale=p=bt709:t=linear:m=gbr:r=full,{format},setsar=1"),false));
+            let tone = format!(
+                "libplacebo={size}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=bt.2390:gamut_mode=perceptual:apply_dolbyvision=0:format=yuv444p16le"
+            );
+            let linear = format!("zscale=p=bt709:t=linear:m=gbr:r=full,{format},setsar=1");
+            // Profile 7 HEVC hung the Intel decode engine during sustained VAAPI/Vulkan interop.
+            if video.dolby_profile != Some(7)
+                && vaapi_available(config, features)
+                && features.vulkan
+            {
+                preferred.push(Pipeline {
+                    name: "BT.2390".into(),
+                    note: note.into(),
+                    backend: "vaapi+vulkan",
+                    filter: format!(
+                        "{tone},hwdownload,format=yuv444p16le,{fps},{linear},format=rgb48le"
+                    ),
+                    float_output: false,
+                });
+            }
+            if video.depth == 10
+                && matches!(config.acceleration, Acceleration::Auto | Acceleration::Qsv)
+                && features.qsv
+                && features.qsv_scale
+            {
+                preferred.push(Pipeline {
+                    name: "BT.2390".into(),
+                    note: note.into(),
+                    backend: "qsv+scale",
+                    filter: format!("scale_qsv={size}:format=p010le,hwdownload,format=p010le,{fps},{tone},{linear},format=rgb48le"),
+                    float_output: false,
+                });
+            }
+            choices.push(("BT.2390", note, format!("{tone},{linear}"), false));
         }
         if !matches!(p.tone, Tone::Bt2390)
             && features.tonemap
@@ -399,43 +436,48 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
     if matches!(config.acceleration, Acceleration::Auto | Acceleration::Qsv) && features.qsv {
         backends.push("qsv")
     }
-    if matches!(
+    if vaapi_available(config, features) {
+        backends.push("vaapi")
+    }
+    backends.push("software");
+    preferred.extend(
+        choices
+            .into_iter()
+            .flat_map(|(name, note, filter, float_output)| {
+                let fps = &fps;
+                backends.iter().map(move |backend| {
+                    let download = if *backend == "software" {
+                        String::new()
+                    } else {
+                        format!(
+                            "hwdownload,format={},",
+                            if video.depth > 8 { "p010le" } else { "nv12" }
+                        )
+                    };
+                    Pipeline {
+                        name: name.into(),
+                        note: note.into(),
+                        backend,
+                        filter: if float_output {
+                            format!("{download}{fps},{filter}")
+                        } else {
+                            format!("{download}{fps},{filter},format=rgb48le")
+                        },
+                        float_output,
+                    }
+                })
+            }),
+    );
+    Ok(preferred)
+}
+
+fn vaapi_available(config: &Config, features: &Features) -> bool {
+    matches!(
         config.acceleration,
         Acceleration::Auto | Acceleration::Vaapi
     ) && features.vaapi
         && cfg!(target_os = "linux")
         && Path::new("/dev/dri/renderD128").exists()
-    {
-        backends.push("vaapi")
-    }
-    backends.push("software");
-    Ok(choices
-        .into_iter()
-        .flat_map(|(name, note, filter, float_output)| {
-            let fps = &fps;
-            backends.iter().map(move |backend| {
-                let download = if *backend == "software" {
-                    String::new()
-                } else {
-                    format!(
-                        "hwdownload,format={},",
-                        if video.depth > 8 { "p010le" } else { "nv12" }
-                    )
-                };
-                Pipeline {
-                    name: name.into(),
-                    note: note.into(),
-                    backend,
-                    filter: if float_output {
-                        format!("{download}{fps},{filter}")
-                    } else {
-                        format!("{download}{fps},{filter},format=rgb48le")
-                    },
-                    float_output,
-                }
-            })
-        })
-        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -476,13 +518,16 @@ pub fn decode(
         &config.threads.to_string(),
     ]);
     if pipeline.backend != "software" && !original {
-        cmd.args([
-            "-hwaccel",
-            pipeline.backend,
-            "-hwaccel_output_format",
-            pipeline.backend,
-        ]);
-        if pipeline.backend == "vaapi" {
+        let backend = match pipeline.backend {
+            "vaapi+vulkan" => {
+                cmd.args(["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]);
+                "vaapi"
+            }
+            "qsv+scale" => "qsv",
+            backend => backend,
+        };
+        cmd.args(["-hwaccel", backend, "-hwaccel_output_format", backend]);
+        if backend == "vaapi" {
             cmd.args(["-hwaccel_device", "/dev/dri/renderD128"]);
         }
     }

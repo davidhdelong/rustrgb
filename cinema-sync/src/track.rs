@@ -401,6 +401,19 @@ pub async fn prepare(config: &Config, path: &Path, report: impl Fn(Progress)) ->
     let temporary = Temporary(data.with_extension("amb.tmp"));
     let mut errors = vec![];
     for pipeline in media::pipelines(config, &video, &features)? {
+        report(Progress {
+            stage: if errors.is_empty() {
+                "Starting decoder"
+            } else {
+                "Trying fallback decoder"
+            }
+            .into(),
+            percent: 0.0,
+            speed: 0.0,
+            elapsed_seconds: started.elapsed().as_secs_f32(),
+            remaining_seconds: None,
+            backend: pipeline.backend.into(),
+        });
         match encode(
             config,
             path,
@@ -462,10 +475,14 @@ pub async fn prepare(config: &Config, path: &Path, report: impl Fn(Progress)) ->
                     index_path: config_path,
                 });
             }
-            Err(error) => errors.push(format!(
-                "{} / {}: {error:#}",
-                pipeline.backend, pipeline.name
-            )),
+            Err(error) => {
+                let diagnostic = format!("{} / {}: {error:#}", pipeline.backend, pipeline.name);
+                eprintln!(
+                    "Track generation fallback for {}: {diagnostic}",
+                    path.display()
+                );
+                errors.push(diagnostic);
+            }
         }
     }
     bail!(
@@ -487,6 +504,7 @@ async fn encode(
     report: &impl Fn(Progress),
     started: std::time::Instant,
 ) -> Result<(u64, Vec<Transition>)> {
+    let attempt_started = std::time::Instant::now();
     let p = &config.processing;
     let (w, h) = video.dimensions(p.width, p.height);
     let mut child = media::decode(
@@ -506,7 +524,12 @@ async fn encode(
     let mut buffer = vec![0; pipeline.frame_bytes(w, h)];
     let mut frames = 0;
     let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
-    while read_frame(&mut input, &mut buffer).await? {
+    let read_result = loop {
+        match read_frame(&mut input, &mut buffer).await {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
+        }
         if let Some(frame) = analyzer.push(frames, picture::unpack(&buffer, pipeline.float_output))
         {
             writer.write_all(&extract.colors(&frame)).await?;
@@ -516,7 +539,7 @@ async fn encode(
             last = std::time::Instant::now();
             let elapsed = started.elapsed().as_secs_f32();
             let seconds = frames as f32 / p.fps as f32;
-            let speed = seconds / elapsed.max(0.01);
+            let speed = seconds / attempt_started.elapsed().as_secs_f32().max(0.01);
             report(Progress {
                 stage: "Analyzing picture and writing zones".into(),
                 percent: (seconds / video.duration as f32 * 100.0).min(99.9),
@@ -526,9 +549,17 @@ async fn encode(
                 backend: pipeline.backend.into(),
             });
         }
-    }
+    };
+    drop(input);
     let status = child.wait().await?;
     let errors = diagnostics.await?;
+    if let Err(error) = read_result {
+        return if errors.is_empty() {
+            Err(error)
+        } else {
+            Err(error.context(errors))
+        };
+    }
     ensure!(
         status.success() && frames > 0,
         "{}",
