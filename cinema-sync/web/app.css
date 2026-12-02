@@ -63,7 +63,7 @@ fieldset{border:1px solid var(--line);min-width:0;border-radius:9px;margin:0 0 1
 legend{font-weight:700;padding-inline:5px}
 fieldset .toolbar{margin-top:12px}
 textarea{min-height:85px}
-#notice{padding:9px;background:var(--surface);border-left:4px solid var(--accent);overflow-wrap:anywhere}
+#notice,#connection{padding:9px;background:var(--surface);border-left:4px solid var(--accent);overflow-wrap:anywhere}
 dialog{width:min(900px,calc(100% - 24px));max-height:90dvh;background:var(--surface);color:inherit;border:1px solid var(--line);border-radius:12px;padding:16px}
 dialog::backdrop{background:#2925219c}
 dl{display:grid;grid-template-columns:minmax(100px,auto) minmax(0,1fr);gap:5px 10px;margin:8px 0 12px}

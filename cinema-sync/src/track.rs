@@ -500,6 +500,21 @@ mod tests {
                     .iter()
                     .all(|p| p[0] > 180 && p[1] < 15 && p[2] < 15)
             );
+            let mut live = crate::live::Live::new(config.clone(), source.clone());
+            let sample = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    if let Some(frame) = live.sample(30)?
+                        && frame.index == 30
+                    {
+                        return Ok::<_, anyhow::Error>(frame);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            assert_eq!(sample.colors.len(), 180);
+            assert!(sample.colors[0] > 180);
+            drop(live);
             drop(reader);
             let shortened = fs::OpenOptions::new()
                 .write(true)

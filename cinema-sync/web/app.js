@@ -33,10 +33,26 @@ async function run(action) {
     catch (error) { notice(error.message, true); }
 }
 
+class ConnectionError extends Error {}
+
+const disconnected = new Set();
+function showConnection(source, failed) {
+    if (failed) disconnected.add(source);
+    else disconnected.delete(source);
+    const banner = $("connection");
+    banner.hidden = disconnected.size === 0;
+    banner.textContent = banner.hidden ? "" : "Cinema Sync is temporarily unreachable. Reconnecting…";
+}
+
 async function api(path, body) {
-    const result = await fetch("/api/" + path, body === undefined ? {} : {
-        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
-    });
+    let result;
+    try {
+        result = await fetch("/api/" + path, body === undefined ? {} : {
+            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+        });
+    } catch (error) {
+        throw new ConnectionError("Cinema Sync is temporarily unreachable.", {cause: error});
+    }
     const data = await result.json().catch(() => null);
     if (!result.ok) throw new Error(data?.error || result.statusText || "Request failed");
     return data;
@@ -514,8 +530,8 @@ async function refreshPlaying() {
     $("play-state").className="status " + status.state;
     $("play-info").textContent=[status.filename===status.title?"":status.filename,status.device,status.hdr,
         status.aspect ? status.aspect.toFixed(2) + ":1" : "",
-        status.streaming ? status.fps.toFixed(0) + " fps · Streaming" : status.title ? (status.available ? "Track ready" : "Lighting stream inactive") : "",
-        status.owner==="plex" && status.streaming ? Math.round(status.drift_ms) + " ms drift" : "",
+        status.streaming ? status.fps.toFixed(0) + (status.live ? " fps · Live processing" : " fps · Streaming") : status.live ? "Waiting for live lighting" : status.title ? (status.available ? "Track ready" : "Lighting stream inactive") : "",
+        status.owner==="plex" && status.streaming ? Math.round(status.drift_ms) + " ms Plex drift" : "",
         status.streaming ? offset(status.offset_ms) : ""].filter(Boolean).join(" · ");
     if (!seeking) {
         $("seek").max=status.duration || 1;
@@ -643,28 +659,40 @@ async function inspect(entry, openPreview) {
 $("inspector").addEventListener("close",()=>{previewRevision++;});
 
 async function start() {
-    config = await api("config");
+    while (!config) {
+        try {
+            config = await api("config");
+            showConnection(start, false);
+        } catch (error) {
+            if (!(error instanceof ConnectionError)) throw error;
+            showConnection(start, true);
+            await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+    }
     fillRoots();
     showModifiers();
     renderConfig();
-    await Promise.allSettled([run(browse),run(refreshJobs),run(refreshPlaying)]);
+    await run(browse);
     api("features").then(features => {
         capabilities = features;
         if ($("settings").hidden) renderConfig();
         const available=Object.entries(features).filter(([,enabled])=>enabled).map(([mode])=>mode);
         $("features").textContent=available.length ? "Compiled FFmpeg features · "+available.join(" · ") : "No optional FFmpeg features detected.";
     }).catch(error=>$("features").textContent=error.message);
-    function poll(task,delay) {
-        setTimeout(async()=>{
-            try {await task();}
-            catch (error) {
-                notice("Cinema Sync connection: " + error.message,true);
-                return poll(task,Math.max(delay,1500));
-            }
-            poll(task,delay);
-        },delay);
+    async function poll(task, delay) {
+        let next = delay;
+        try {
+            await task();
+            showConnection(task, false);
+        } catch (error) {
+            const failed = error instanceof ConnectionError;
+            showConnection(task, failed);
+            if (!failed) notice(error.message, true);
+            next = Math.max(delay, 1500);
+        }
+        setTimeout(() => poll(task, delay), next);
     }
-    poll(refreshJobs,1200);
-    poll(refreshPlaying,250);
+    poll(refreshJobs, 1200);
+    poll(refreshPlaying, 250);
 }
 run(start);

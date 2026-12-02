@@ -48,6 +48,7 @@ pub enum Command {
     Plex(Option<Observation>),
     PlexError(String),
     Configured,
+    Shutdown(tokio::sync::oneshot::Sender<()>),
 }
 #[derive(Clone, Serialize, Default)]
 pub struct Status {
@@ -62,6 +63,7 @@ pub struct Status {
     pub aspect: Option<f32>,
     pub available: bool,
     pub streaming: bool,
+    pub live: bool,
     pub fps: f64,
     pub offset_ms: i64,
     pub drift_ms: i64,
@@ -90,6 +92,7 @@ struct Clock {
     rate_adjustment: f64,
     adjust_for: f64,
     last_plex_report: Option<(f64, Instant)>,
+    plex_samples: std::collections::VecDeque<(f64, Instant)>,
 }
 impl Clock {
     fn new(position: f64, anchor: Instant, mode: Mode) -> Self {
@@ -100,6 +103,7 @@ impl Clock {
             rate_adjustment: 0.0,
             adjust_for: 0.0,
             last_plex_report: None,
+            plex_samples: Default::default(),
         }
     }
     fn at(&self, now: Instant) -> f64 {
@@ -160,28 +164,59 @@ impl Clock {
         } else {
             0.0
         };
-        let position_now = position
+        let sample_time = observed
+            .checked_sub(Duration::from_secs_f64(sample_age))
+            .unwrap_or(observed);
+        let mut position_now = position
             + if mode.moving() {
-                now.saturating_duration_since(observed).as_secs_f64() + sample_age
+                now.saturating_duration_since(sample_time).as_secs_f64()
             } else {
                 0.0
             };
         let backward_seek =
             !mode_changed && previous.is_some_and(|(last, _)| last - position > 0.5);
-        let drift = if backward_seek {
+        let mut samples = std::mem::take(&mut self.plex_samples);
+        let forward_seek = samples.back().is_some_and(|&(last, time)| {
+            position - last > sample_time.saturating_duration_since(time).as_secs_f64() + 2.0
+        });
+        if mode_changed || backward_seek || forward_seek {
+            samples.clear();
+        }
+        if mode.moving() {
+            samples.push_back((position, sample_time));
+            if samples.len() > 3 {
+                samples.pop_front();
+            }
+            // Compare fresh reports at the same instant so one late report
+            // cannot drag the lighting clock away from the other two.
+            if samples.len() == 3 {
+                let mut predictions = [0.0; 3];
+                for (value, &(offset, time)) in predictions.iter_mut().zip(&samples) {
+                    *value = offset + now.saturating_duration_since(time).as_secs_f64();
+                }
+                predictions.sort_by(f64::total_cmp);
+                position_now = predictions[1];
+            }
+        }
+        let drift = if backward_seek || forward_seek {
             let drift = position_now - self.at(now);
             *self = Self::new(position_now, now, mode);
             drift
         } else {
             self.resync(position_now, now, mode)
         };
+        self.plex_samples = samples;
         self.last_plex_report = Some((position, observed));
-        Some((drift, mode_changed || backward_seek || drift.abs() > 1.5))
+        Some((
+            drift,
+            mode_changed || backward_seek || forward_seek || drift.abs() > 1.5,
+        ))
     }
 }
 
 struct Active {
     reader: Option<Reader>,
+    live: Option<crate::live::Live>,
     mapping: Mapping,
     output: Output,
     clock: Clock,
@@ -202,19 +237,38 @@ impl Active {
         active: &mut Option<Self>,
     ) -> Result<Self> {
         let source = async {
-            let reader = match path {
-                Some(path) => Some(Reader::open(config, &path).await?),
-                None => None,
+            let (reader, live) = match path {
+                Some(path) => match Reader::open(config, &path).await {
+                    Ok(reader) => (Some(reader), None),
+                    Err(_)
+                        if obs.is_some_and(|value| {
+                            value.duration.is_finite() && value.duration > 0.0
+                        }) =>
+                    {
+                        (None, Some(crate::live::Live::new(config.clone(), path)))
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => (None, None),
             };
-            let zones = reader.as_ref().map_or([1; 4], |r| r.meta.zones);
+            let zones = reader.as_ref().map_or_else(
+                || {
+                    if live.is_some() {
+                        config.processing.zones
+                    } else {
+                        [1; 4]
+                    }
+                },
+                |reader| reader.meta.zones,
+            );
             let mut layout = config.controller.clone();
             if pattern.is_some() {
                 layout.blend_corners = false;
             }
-            Ok::<_, anyhow::Error>((reader, Mapping::new(&layout, zones)?))
+            Ok::<_, anyhow::Error>((reader, live, Mapping::new(&layout, zones)?))
         }
         .await;
-        let (reader, mapping) = match source {
+        let (reader, live, mapping) = match source {
             Ok(source) => source,
             Err(error) => {
                 stop(active).await;
@@ -244,18 +298,28 @@ impl Active {
                 ..Clock::new(v.position, v.observed, v.mode)
             },
         );
-        let (filename, hdr, duration, fps) = reader.as_ref().map_or_else(
-            || ("Test pattern".into(), String::new(), 120.0, 24.0),
-            |r| {
-                (
-                    r.meta.filename.clone(),
-                    r.meta.hdr.clone(),
-                    r.meta.track_duration(),
-                    f64::from(r.meta.fps[0]) / f64::from(r.meta.fps[1]),
-                )
-            },
-        );
+        let (filename, hdr, duration, fps) = if let (true, Some(obs)) = (live.is_some(), obs) {
+            (
+                obs.filename.clone(),
+                String::new(),
+                obs.duration,
+                f64::from(config.processing.fps),
+            )
+        } else {
+            reader.as_ref().map_or_else(
+                || ("Test pattern".into(), String::new(), 120.0, 24.0),
+                |r| {
+                    (
+                        r.meta.filename.clone(),
+                        r.meta.hdr.clone(),
+                        r.meta.track_duration(),
+                        f64::from(r.meta.fps[0]) / f64::from(r.meta.fps[1]),
+                    )
+                },
+            )
+        };
         let meta = Status {
+            live: live.is_some(),
             owner: if obs.is_some() { "plex" } else { "manual" }.into(),
             title: obs.map_or_else(|| filename.clone(), |v| v.title.clone()),
             filename,
@@ -264,13 +328,14 @@ impl Active {
             seconds: clock.at(now),
             duration,
             hdr,
-            available: true,
+            available: live.is_none(),
             streaming: true,
             fps,
             ..Default::default()
         };
         Ok(Self {
             reader,
+            live,
             mapping,
             output,
             clock,
@@ -288,9 +353,20 @@ impl Active {
         if at >= self.meta.duration && self.clock.mode.moving() {
             return Ok(false);
         }
+        if self.meta.owner == "plex" && self.clock.mode == Mode::Paused {
+            if self.meta.streaming {
+                self.output.release().await;
+            }
+            self.meta.streaming = false;
+            self.meta.colors.clear();
+            self.meta.seconds = at.clamp(0.0, self.meta.duration);
+            self.meta.state = Mode::Paused;
+            self.due = now + Duration::from_millis(200);
+            return Ok(true);
+        }
         let fps = self.meta.fps;
         let shifted = at
-            + if self.reader.is_some() {
+            + if self.pattern.is_none() {
                 config.offset_ms as f64 / 1000.0
             } else {
                 0.0
@@ -313,6 +389,28 @@ impl Active {
                         .saturating_sub(1),
                 )
                 .map(|t| t.crop.ratio());
+        } else if let Some(live) = self.live.as_mut() {
+            stream_index = stream_index.min((self.meta.duration * fps).ceil() as u64 - 1);
+            if let Some(frame) = live.sample(stream_index)? {
+                self.last_frame = Some(frame.index);
+                self.zone_rgb = frame.colors;
+                self.meta.aspect = Some(frame.aspect);
+            }
+            let ready = self.last_frame.is_some_and(|last| {
+                last <= stream_index && stream_index - last <= (fps / 6.0) as u64
+            });
+            if !ready {
+                if self.meta.streaming {
+                    self.output.release().await;
+                }
+                self.meta.streaming = false;
+                self.meta.colors.clear();
+                self.meta.seconds = at;
+                self.meta.state = self.clock.mode;
+                self.meta.offset_ms = config.offset_ms;
+                self.due = now + Duration::from_millis(25);
+                return Ok(true);
+            }
         } else if let Some(pattern) = &self.pattern {
             self.zone_rgb = test_colors(pattern);
         }
@@ -325,6 +423,7 @@ impl Active {
             self.physical[led * 3..][..3].fill((90.0 * config.intensity).round() as u8);
         }
         self.output.send(&self.physical).await?;
+        self.meta.streaming = true;
         self.meta.seconds = at.clamp(0.0, self.meta.duration);
         self.meta.state = self.clock.mode;
         self.meta.offset_ms = config.offset_ms;
@@ -332,7 +431,7 @@ impl Active {
         // Calculate the next presentation boundary from the anchored clock.
         // When late, send the current frame once and skip the missed frames.
         self.due = if self.clock.mode.moving() {
-            let next = if self.reader.is_some() && shifted >= self.meta.duration {
+            let next = if self.pattern.is_none() && shifted >= self.meta.duration {
                 shifted + 1.0 / fps
             } else {
                 (stream_index + 1) as f64 / fps
@@ -424,8 +523,10 @@ async fn run(
                     Ok(true)=>*status.write().await=active.as_ref().unwrap().meta.clone(),
                     result=>{
                         let error=result.err().map(|e|format!("{e:#}"));
+                        let previous = active.as_ref().unwrap().meta.clone();
                         stop(&mut active).await;
-                        *status.write().await=Status{error,..Default::default()};
+                        retry_after = Instant::now() + Duration::from_secs(4);
+                        *status.write().await=Status{error, streaming:false, colors:vec![], ..previous};
                     }
                 }
             }
@@ -457,6 +558,11 @@ async fn run(
                             _=>{}
                         }
                         value.due=now;
+                    }
+                    Command::Shutdown(done)=>{
+                        stop(&mut active).await;
+                        let _ = done.send(());
+                        break;
                     }
                     Command::Stop=>{
                         stop(&mut active).await;
@@ -498,7 +604,15 @@ async fn run(
                         if plex_path==obs.path && let Some(value)=active.as_mut() {
                             if let Some((drift, refresh)) = value.clock.follow_plex(obs.position, obs.observed, now, obs.mode) {
                                 value.meta.drift_ms=(drift*1000.0) as i64;
-                                if refresh {value.due=now;}
+                                if refresh {
+                                    if let Some(live) = value.live.as_mut()
+                                        && (drift.abs() > 0.5 || (value.last_frame.is_some() && value.meta.seconds > value.clock.at(now)))
+                                    {
+                                        live.reset();
+                                        value.last_frame = None;
+                                    }
+                                    value.due=now;
+                                }
                             }
                             value.meta.error=None;
                         }else if now>=retry_after || plex_path!=obs.path {
@@ -605,6 +719,23 @@ mod tests {
             .unwrap();
         assert!(drift.abs() < 0.001 && !seek);
         assert_eq!(clock.rate(after), 1.0);
+    }
+
+    #[test]
+    fn plex_clock_filters_a_late_report_but_accepts_a_forward_seek() {
+        let start = Instant::now();
+        let mut clock = Clock::new(30.0, start, Mode::Playing);
+        for (elapsed, position) in [(0, 30.0), (10, 40.0), (21, 50.0)] {
+            let now = start + Duration::from_secs(elapsed);
+            let (drift, seek) = clock
+                .follow_plex(position, now, now, Mode::Playing)
+                .unwrap();
+            assert!(drift.abs() < 0.001 && !seek);
+        }
+        let now = start + Duration::from_secs(22);
+        let (_, seek) = clock.follow_plex(80.0, now, now, Mode::Playing).unwrap();
+        assert!(seek);
+        assert_eq!(clock.at(now), 80.0);
     }
 
     #[tokio::test]

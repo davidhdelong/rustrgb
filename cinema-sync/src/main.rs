@@ -1,6 +1,7 @@
 mod config;
 mod jobs;
 mod library;
+mod live;
 mod media;
 mod picture;
 mod playback;
@@ -82,11 +83,12 @@ async fn main() -> Result<()> {
         player.clone(),
         wake.clone(),
     ));
+    tokio::spawn(plex::listen(config.clone(), wake.clone()));
     let app = App {
         config,
         config_file: path,
         save: Arc::new(Mutex::new(())),
-        player,
+        player: player.clone(),
         client,
         wake,
         queue: jobs::Queue::default(),
@@ -132,7 +134,31 @@ async fn main() -> Result<()> {
         .route("/api/playing", get(playing).post(play))
         .with_state(app);
     println!("RustRGB Cinema Sync is listening on {address}");
-    axum::serve(listener, routes).await?;
+    axum::serve(listener, routes)
+        .with_graceful_shutdown(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                match signal(SignalKind::terminate()) {
+                    Ok(mut terminate) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {},
+                            _ = terminate.recv() => {},
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+            let (done, restored) = tokio::sync::oneshot::channel();
+            if player.send(Command::Shutdown(done)).await.is_ok() {
+                let _ = restored.await;
+            }
+        })
+        .await?;
     Ok(())
 }
 async fn config_get(State(app): State<App>) -> Api<Config> {

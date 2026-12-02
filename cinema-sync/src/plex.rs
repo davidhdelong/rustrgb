@@ -188,6 +188,80 @@ pub fn event_wakes(payload: &Value, selected: &str) -> bool {
         )
         && payload["Player"]["uuid"] == selected
 }
+fn playback_notification(message: &str, selected: &str) -> bool {
+    if selected.is_empty() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(message) else {
+        return false;
+    };
+    let notification = &value["NotificationContainer"];
+    array(&notification["PlaySessionStateNotification"])
+        .iter()
+        .any(|event| event["clientIdentifier"] == selected)
+}
+
+pub async fn listen(config: Arc<RwLock<Config>>, wake: Arc<Notify>) {
+    loop {
+        let settings = config.read().await.plex.clone();
+        if !settings.client.is_empty()
+            && let Ok(mut address) = url(&settings, ":/websockets/notifications")
+            && address.set_scheme("ws").is_ok()
+        {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            if let Ok(mut request) = address.as_str().into_client_request() {
+                if !settings.token.is_empty()
+                    && let Ok(mut token) = settings.token.parse::<reqwest::header::HeaderValue>()
+                {
+                    token.set_sensitive(true);
+                    request.headers_mut().insert("X-Plex-Token", token);
+                }
+                listen_connection(request, &settings, &config, &wake).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn listen_connection(
+    request: impl tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
+    settings: &Plex,
+    config: &RwLock<Config>,
+    wake: &Notify,
+) {
+    use futures_util::StreamExt;
+    let Ok(Ok((mut socket, _))) = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    else {
+        return;
+    };
+    let mut check = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        tokio::select! {
+            message = socket.next() => {
+                match message {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(message))) => {
+                        if playback_notification(&message, &settings.client) {
+                            wake.notify_one();
+                        }
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+            _ = check.tick() => {
+                let current = &config.read().await.plex;
+                if current.url != settings.url || current.token != settings.token || current.client != settings.client {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub async fn poll(
     config: Arc<RwLock<Config>>,
     client: reqwest::Client,
@@ -226,6 +300,48 @@ pub async fn poll(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn websocket_playback_event_wakes_the_poller() -> Result<()> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = accept_async(stream).await?;
+            let event = json!({"NotificationContainer":{"PlaySessionStateNotification":[
+                {"clientIdentifier":"tv","state":"paused","viewOffset":61768}
+            ]}});
+            socket.send(Message::Text(event.to_string().into())).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let config = Arc::new(RwLock::new(Config {
+            plex: Plex {
+                url: format!("http://{address}"),
+                client: "tv".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let wake = Arc::new(Notify::new());
+        let task = tokio::spawn(listen(config, wake.clone()));
+        let received = tokio::time::timeout(Duration::from_secs(3), wake.notified()).await;
+        task.abort();
+        received?;
+        server.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn playback_events_wake_only_the_selected_client() {
+        let event = json!({"NotificationContainer":{"PlaySessionStateNotification":[
+            {"clientIdentifier":"tv","state":"paused","viewOffset":61768}
+        ]}})
+        .to_string();
+        assert!(playback_notification(&event, "tv"));
+        assert!(!playback_notification(&event, "other"));
+        assert!(!playback_notification("invalid", "tv"));
+    }
     #[test]
     fn refuses_ambiguous_versions_and_wakes_only_target_device() {
         let s = json!({"Media":[{"Part":[{"file":"/movies/cut1.mkv"}]},{"Part":[{"file":"/movies/cut2.mkv"}]}]});

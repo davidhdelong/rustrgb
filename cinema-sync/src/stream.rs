@@ -169,12 +169,86 @@ impl Encoder {
     }
 }
 
+struct Brightness {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    restore: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
+}
+
+impl Brightness {
+    async fn read(client: &reqwest::Client, url: &reqwest::Url) -> Result<u64> {
+        let state: serde_json::Value = client
+            .get(url.clone())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        state["bri"]
+            .as_u64()
+            .filter(|value| (1..=255).contains(value))
+            .context("Controller did not report master brightness")
+    }
+
+    async fn write(client: &reqwest::Client, url: &reqwest::Url, brightness: u64) -> Result<()> {
+        client
+            .post(url.clone())
+            .json(&serde_json::json!({"bri":brightness}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn start(&mut self) -> Result<()> {
+        if self.restore.is_some() {
+            return Ok(());
+        }
+        let (client, url) = (self.client.clone(), self.url.clone());
+        let previous = Self::read(&client, &url).await?;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
+                        if Self::read(&client, &url).await.is_ok_and(|value| value != 255) {
+                            let _ = Self::write(&client, &url, 255).await;
+                        }
+                    }
+                }
+            }
+            if previous != 255
+                && let Err(error) = Self::write(&client, &url, previous).await
+            {
+                eprintln!("Could not restore controller brightness: {error:#}");
+            }
+        });
+        self.restore = Some((stop, worker));
+        if previous != 255 {
+            Self::write(&self.client, &self.url, 255).await?;
+        }
+        Ok(())
+    }
+
+    async fn stop(&mut self) {
+        if let Some((stop, worker)) = self.restore.take() {
+            let _ = stop.send(());
+            let _ = worker.await;
+        }
+    }
+}
+
 pub struct Output {
     socket: UdpSocket,
     encoder: Encoder,
     packet: Vec<u8>,
     leds: usize,
     pub settings: Controller,
+    brightness: Option<Brightness>,
 }
 impl Output {
     pub async fn open(client: &reqwest::Client, settings: &Controller) -> Result<Self> {
@@ -215,17 +289,35 @@ impl Output {
             packet: Vec::with_capacity(12 + leds * 3),
             leds,
             settings: settings.clone(),
+            brightness: if settings.manual {
+                None
+            } else {
+                Some(Brightness {
+                    client: client.clone(),
+                    url: host_url(&settings.host)?.join("json/state")?,
+                    restore: None,
+                })
+            },
         })
     }
     pub async fn send(&mut self, colors: &[u8]) -> Result<()> {
         ensure!(colors.len() == self.leds * 3, "Wrong number of LED colors");
+        if let Some(brightness) = &mut self.brightness {
+            brightness.start().await?;
+        }
         self.encoder.packet(colors, &mut self.packet);
         self.socket.send(&self.packet).await?;
         Ok(())
     }
     pub async fn stop(mut self) {
+        self.release().await;
+    }
+    pub async fn release(&mut self) {
         self.encoder.packet(&[], &mut self.packet);
         let _ = self.socket.send(&self.packet).await;
+        if let Some(brightness) = &mut self.brightness {
+            brightness.stop().await;
+        }
     }
 }
 

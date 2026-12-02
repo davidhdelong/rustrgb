@@ -1,6 +1,6 @@
 # RustRGB Cinema Sync
 
-Cinema Sync prepares lighting tracks from selected movie files and sends them to the RustRGB backlight during manual or Plex playback. The standalone Rust service uses FFmpeg only for track generation and previews. It does not need a camera. The browser interface is included in the executable.
+Cinema Sync prepares lighting tracks from selected movie files and sends them to the RustRGB backlight during manual or Plex playback. The standalone Rust service uses FFmpeg for track generation, previews, and live fallback. It does not need a camera. The browser interface is included in the executable.
 
 ## Run on Linux or Windows
 
@@ -35,7 +35,7 @@ Click **Play** next to a ready movie to test with no Plex connection. The app pl
 
 Enter the local Plex Media Server HTTP URL, typically `http://server-address:32400`, and an API token. Click **Test Plex and find devices** while the TV client is playing, select its ID, and save. Cinema Sync uses the selected client's exact media file. For different mount points, enter one mapping per line in the form `/server/movies => /mnt/movies` or `/server/movies => D:\Movies`. The local target must be accessible under a configured movie directory.
 
-Enable **Automatic Plex** in Now Playing. If using [Plex webhooks](https://support.plex.tv/articles/115002267687-webhooks/), set the URL to `http://LAPTOP_LAN_IP:8080/api/plex/webhook`. A webhook wakes the REST poller. Polling works independently, including on installations without webhooks. The service polls active sessions about four times per second and uses a configurable interval while idle. Some players repeat the same position for several seconds. Cinema Sync advances its local playback clock between fresh reports and applies small timing corrections gradually. Short interruptions freeze the current light where possible. Use the offset setting to compensate for a consistent difference at the TV. A missing or ambiguous track leaves the controller’s normal lighting active. Manual playback has priority until it ends or you stop it.
+Enable **Automatic Plex** in Now Playing. If using [Plex webhooks](https://support.plex.tv/articles/115002267687-webhooks/), set the URL to `http://LAPTOP_LAN_IP:8080/api/plex/webhook`. Plex WebSocket playback notifications for the selected device trigger an immediate REST refresh. Webhooks can also wake the poller, and periodic polling continues if neither event feed is available. The service polls active sessions about four times per second and uses a configurable interval while idle. Some players repeat the same position for several seconds. Cinema Sync advances its local playback clock between fresh reports and applies small timing corrections gradually. Pausing Plex returns the controller to its normal bias lighting. Synchronized lighting resumes with playback. Short connection interruptions can freeze the current light. Use the offset setting to compensate for a consistent difference at the TV. If Plex identifies a readable movie without a usable saved track, Cinema Sync decodes a small buffer of lighting frames in memory. It resumes ordinary bias lighting while it waits for frames or if decoding falls behind. An ambiguous movie leaves ordinary bias lighting active. Manual playback has priority until it ends or you stop it.
 
 ## Color, cropping, and track storage
 
@@ -43,7 +43,7 @@ The processing pipeline honors source display aspect ratio and color tags. Untag
 
 Adaptive cropping uses evidence over nearby frames to move the sampling perimeter as the active picture changes. Fixed, manual, and disabled modes are also available. Dark scenes can retain the last confirmed crop, with the lighting still sampled from the actual picture. The source video is never changed.
 
-A track consists of a JSON index and uncompressed `.amb` data with fixed-size frames. Defaults are 60 RGB zones at 24 FPS, or 180 bytes per frame and about 15.55 MB per hour. Playback reads frames incrementally and does not start FFmpeg. A 270-pixel controller receives 822-byte RGB1 packets, about 158 kbps of payload at 24 FPS. Frame count, length, source path, size, timestamp, and a sampled fingerprint are checked before playback. The job queue and viewer state are in memory. Settings and finished tracks persist on disk.
+A track consists of a JSON index and uncompressed `.amb` data with fixed-size frames. Defaults are 60 RGB zones at 24 FPS, or 180 bytes per frame and about 15.55 MB per hour. Playback of saved tracks reads frames incrementally without starting FFmpeg. A 270-pixel controller receives 822-byte RGB1 packets, about 158 kbps of payload at 24 FPS. Frame count, length, source path, size, timestamp, and a sampled fingerprint are checked before playback. The job queue and viewer state are in memory. Settings and finished tracks persist on disk.
 
 ## Optional container
 
