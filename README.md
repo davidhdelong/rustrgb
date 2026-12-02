@@ -21,6 +21,10 @@ Use individually addressable **SK6812 RGBW** pixels in **GRBW** order (green, re
 
 This project is derived from [WLED v16.0.1](https://github.com/wled/WLED/tree/v16.0.1) by Christian Schwinne and the WLED contributors. See [LICENSE](LICENSE) for the original copyright notice and EUPL terms.
 
+## Cinema Sync
+
+[RustRGB Cinema Sync](cinema-sync/README.md) is a standalone Rust companion app that generates lighting tracks from selected movies and streams them to the controller during manual or Plex playback.
+
 ## Camera capture on Linux
 
 The [RustRGB Camera Capture app](ambilight/app.py) uses a USB or built-in webcam to follow the colors around a TV or monitor. It requires Python 3 with Tkinter and FFmpeg with Video4Linux2 support. [FFmpeg webcam input documentation](https://ffmpeg.org/ffmpeg-devices.html#video4linux2_002c-v4l2)

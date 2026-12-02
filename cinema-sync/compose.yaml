@@ -1,0 +1,10 @@
+services:
+  cinema-sync:
+    build: .
+    ports:
+      - "8080:8080/tcp"
+    volumes:
+      - cinema-data:/data
+      - "${MOVIE_DIRECTORY:-./movies}:/movies:ro"
+volumes:
+  cinema-data:
