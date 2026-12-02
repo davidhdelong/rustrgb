@@ -328,6 +328,8 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
     let (w, h) = video.dimensions(p.width, p.height);
     let hdr = video.hdr != Hdr::Sdr;
     let dv = video.hdr == Hdr::DolbyVision;
+    // Both Intel hardware decode paths hung on sustained Profile 7 input.
+    let hardware_decode = video.dolby_profile != Some(7);
     let compatible = matches!(
         (video.dolby_profile, video.dolby_base),
         (Some(7), _) | (Some(8), Some(1))
@@ -373,8 +375,7 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
                 "libplacebo={size}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=bt.2390:gamut_mode=perceptual:apply_dolbyvision=0:format=yuv444p16le"
             );
             let linear = format!("zscale=p=bt709:t=linear:m=gbr:r=full,{format},setsar=1");
-            // Profile 7 HEVC hung the Intel decode engine during sustained VAAPI/Vulkan interop.
-            if video.dolby_profile != Some(7)
+            if hardware_decode
                 && vaapi_available(config, features)
                 && features.vulkan
             {
@@ -388,7 +389,8 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
                     float_output: false,
                 });
             }
-            if video.depth == 10
+            if hardware_decode
+                && video.depth == 10
                 && matches!(config.acceleration, Acceleration::Auto | Acceleration::Qsv)
                 && features.qsv
                 && features.qsv_scale
@@ -401,7 +403,12 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
                     float_output: false,
                 });
             }
-            choices.push(("BT.2390", note, format!("{tone},{linear}"), false));
+            let filter = if hardware_decode {
+                format!("{tone},{linear}")
+            } else {
+                format!("zscale={input}:{size},format=yuv420p10le,{tone},{linear}")
+            };
+            choices.push(("BT.2390", note, filter, false));
         }
         if !matches!(p.tone, Tone::Bt2390)
             && features.tonemap
@@ -433,10 +440,10 @@ pub fn pipelines(config: &Config, video: &Info, features: &Features) -> Result<V
         );
     }
     let mut backends = vec![];
-    if matches!(config.acceleration, Acceleration::Auto | Acceleration::Qsv) && features.qsv {
+    if hardware_decode && matches!(config.acceleration, Acceleration::Auto | Acceleration::Qsv) && features.qsv {
         backends.push("qsv")
     }
-    if vaapi_available(config, features) {
+    if hardware_decode && vaapi_available(config, features) {
         backends.push("vaapi")
     }
     backends.push("software");
@@ -584,6 +591,30 @@ pub fn decode(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn profile_seven_uses_software_and_scales_before_bt2390() -> Result<()> {
+        let container = json!({"streams":[{
+            "codec_type":"video", "width":3840, "height":2160,
+            "color_transfer":"smpte2084", "color_primaries":"bt2020",
+            "color_space":"bt2020nc", "pix_fmt":"yuv420p10le",
+            "side_data_list":[{"dv_profile":7}]
+        }], "format":{"duration":"60"}});
+        let video = Info::from_probe(&container, &json!({}))?;
+        let features = Features {
+            zscale: true,
+            placebo: true,
+            qsv: true,
+            qsv_scale: true,
+            ..Default::default()
+        };
+        let choices = pipelines(&Config::default(), &video, &features)?;
+        assert_eq!(video.dolby_profile, Some(7));
+        assert!(choices.iter().all(|pipeline| pipeline.backend == "software"));
+        assert!(choices[0].filter.contains("format=yuv420p10le,libplacebo="));
+        assert!(choices[0].filter.contains("apply_dolbyvision=0"));
+        Ok(())
+    }
 
     #[test]
     fn normalizes_matroska_start_and_identifies_hdr_metadata() -> Result<()> {

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::SeekFrom,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     fs::{self, File},
@@ -17,6 +17,25 @@ use tokio::{
 };
 
 const VERSION: u32 = 1;
+const DECODER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct DecoderStalled;
+
+impl std::fmt::Display for DecoderStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FFmpeg produced no complete frame or exit status for {} seconds", DECODER_TIMEOUT.as_secs())
+    }
+}
+
+impl std::error::Error for DecoderStalled {}
+
+async fn with_decoder_timeout<T>(duration: Duration, operation: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(duration, operation)
+        .await
+        .map_err(|_| DecoderStalled.into())
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -400,7 +419,11 @@ pub async fn prepare(config: &Config, path: &Path, report: impl Fn(Progress)) ->
     let config_path = index(config, path);
     let temporary = Temporary(data.with_extension("amb.tmp"));
     let mut errors = vec![];
+    let mut hardware_stalled = false;
     for pipeline in media::pipelines(config, &video, &features)? {
+        if hardware_stalled && pipeline.backend != "software" {
+            continue;
+        }
         report(Progress {
             stage: if errors.is_empty() {
                 "Starting decoder"
@@ -476,12 +499,17 @@ pub async fn prepare(config: &Config, path: &Path, report: impl Fn(Progress)) ->
                 });
             }
             Err(error) => {
+                let stalled = error.is::<DecoderStalled>();
+                hardware_stalled |= stalled;
                 let diagnostic = format!("{} / {}: {error:#}", pipeline.backend, pipeline.name);
                 eprintln!(
                     "Track generation fallback for {}: {diagnostic}",
                     path.display()
                 );
                 errors.push(diagnostic);
+                if stalled && pipeline.backend == "software" {
+                    break;
+                }
             }
         }
     }
@@ -516,7 +544,7 @@ async fn encode(
         None,
         media::DecodePurpose::Background,
     )?;
-    let diagnostics = tokio::spawn(stderr(child.stderr.take().unwrap()));
+    let mut diagnostics = tokio::spawn(stderr(child.stderr.take().unwrap()));
     let mut input = BufReader::with_capacity(65536, child.stdout.take().unwrap());
     let mut writer = BufWriter::new(File::create(out).await?);
     let mut analyzer = Analyzer::new(w, h, p);
@@ -525,10 +553,10 @@ async fn encode(
     let mut frames = 0;
     let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let read_result = loop {
-        match read_frame(&mut input, &mut buffer).await {
-            Ok(true) => {}
-            Ok(false) => break Ok(()),
-            Err(error) => break Err(error),
+        match with_decoder_timeout(DECODER_TIMEOUT, read_frame(&mut input, &mut buffer)).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => break Ok(()),
+            Ok(Err(error)) | Err(error) => break Err(error),
         }
         if let Some(frame) = analyzer.push(frames, picture::unpack(&buffer, pipeline.float_output))
         {
@@ -551,8 +579,26 @@ async fn encode(
         }
     };
     drop(input);
-    let status = child.wait().await?;
-    let errors = diagnostics.await?;
+    if let Err(error) = &read_result
+        && error.is::<DecoderStalled>()
+    {
+        diagnostics.abort();
+        child.start_kill().ok();
+        return Err(DecoderStalled.into());
+    }
+    let completion = with_decoder_timeout(DECODER_TIMEOUT, async {
+        let status = child.wait().await?;
+        let errors = (&mut diagnostics).await?;
+        Ok::<_, anyhow::Error>((status, errors))
+    }).await;
+    let (status, errors) = match completion {
+        Ok(result) => result?,
+        Err(error) => {
+            diagnostics.abort();
+            child.start_kill().ok();
+            return Err(error);
+        }
+    };
     if let Err(error) = read_result {
         return if errors.is_empty() {
             Err(error)
@@ -579,6 +625,19 @@ async fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn times_out_when_a_decoder_leaves_a_partial_frame() -> Result<()> {
+        let (mut writer, mut reader) = tokio::io::duplex(8);
+        writer.write_all(&[1]).await?;
+        let result = with_decoder_timeout(
+            Duration::from_millis(25),
+            read_frame(&mut reader, &mut [0; 2]),
+        )
+        .await;
+        assert!(result.unwrap_err().is::<DecoderStalled>());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn generates_and_seeks_real_ffmpeg_tracks() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("rustrgb-track-test-{}", std::process::id()));
