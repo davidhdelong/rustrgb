@@ -111,8 +111,9 @@ fn source(session: &Value) -> Result<Option<&str>> {
 }
 
 async fn current(client: &reqwest::Client, config: &Config) -> Result<Option<Observation>> {
-    let observed = Instant::now();
+    let requested = Instant::now();
     let sessions = fetch(client, &config.plex, "status/sessions").await?;
+    let observed = requested + requested.elapsed() / 2;
     let mut matches = array(&sessions["MediaContainer"]["Metadata"])
         .iter()
         .filter(|s| s["type"] == "movie" && s["Player"]["machineIdentifier"] == config.plex.client);
@@ -200,7 +201,7 @@ pub async fn poll(
             let next = match current(&client, &config).await {
                 Ok(value) => {
                     if value.is_some() {
-                        seconds = 1.0;
+                        seconds = 0.25;
                     }
                     Command::Plex(value)
                 }

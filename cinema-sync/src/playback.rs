@@ -87,7 +87,9 @@ struct Clock {
     position: f64,
     anchor: Instant,
     mode: Mode,
-    rate: f64,
+    rate_adjustment: f64,
+    adjust_for: f64,
+    last_plex_report: Option<(f64, Instant)>,
 }
 impl Clock {
     fn new(position: f64, anchor: Instant, mode: Mode) -> Self {
@@ -95,16 +97,24 @@ impl Clock {
             position,
             anchor,
             mode,
-            rate: 1.0,
+            rate_adjustment: 0.0,
+            adjust_for: 0.0,
+            last_plex_report: None,
         }
     }
     fn at(&self, now: Instant) -> f64 {
-        self.position
-            + if self.mode.moving() {
-                now.saturating_duration_since(self.anchor).as_secs_f64() * self.rate
-            } else {
-                0.0
-            }
+        if !self.mode.moving() {
+            return self.position;
+        }
+        let elapsed = now.saturating_duration_since(self.anchor).as_secs_f64();
+        self.position + elapsed + elapsed.min(self.adjust_for) * self.rate_adjustment
+    }
+    fn rate(&self, now: Instant) -> f64 {
+        if now.saturating_duration_since(self.anchor).as_secs_f64() < self.adjust_for {
+            1.0 + self.rate_adjustment
+        } else {
+            1.0
+        }
     }
     fn mode(&mut self, mode: Mode, now: Instant) {
         *self = Self::new(self.at(now), now, mode);
@@ -115,17 +125,58 @@ impl Clock {
     fn resync(&mut self, position: f64, now: Instant, mode: Mode) -> f64 {
         let current = self.at(now);
         let drift = position - current;
-        if self.mode != mode || drift.abs() > 1.0 || (!mode.moving() && drift.abs() > 0.05) {
+        if self.mode != mode || drift.abs() > 1.5 || (!mode.moving() && drift.abs() > 0.05) {
             *self = Self::new(position, now, mode);
         } else if mode.moving() {
-            *self = Self {
-                position: current,
-                anchor: now,
-                mode,
-                rate: 1.0 + (drift / 2.5).clamp(-0.10, 0.10),
-            };
+            let adjust_for = (drift.abs() / 0.08).max(3.0);
+            *self = Self::new(current, now, mode);
+            self.adjust_for = adjust_for;
+            self.rate_adjustment = drift / adjust_for;
         }
         drift
+    }
+
+    fn follow_plex(
+        &mut self,
+        position: f64,
+        observed: Instant,
+        now: Instant,
+        mode: Mode,
+    ) -> Option<(f64, bool)> {
+        let mode_changed = self.mode != mode;
+        // Plex can return a cached position for several polls while the client
+        // is playing. Keep the local clock running until the client reports again.
+        let previous = self.last_plex_report.replace((position, observed));
+        if !mode_changed && previous.is_some_and(|(time, _)| time == position) {
+            return None;
+        }
+        let since_prior_poll = previous
+            .map(|(_, past)| observed.saturating_duration_since(past))
+            .unwrap_or_default();
+        // A regular update arrived somewhere between two polls. Compensate
+        // half of that window without guessing after a gap or a state change.
+        let sample_age = if !mode_changed && since_prior_poll <= Duration::from_millis(500) {
+            since_prior_poll.as_secs_f64() / 2.0
+        } else {
+            0.0
+        };
+        let position_now = position
+            + if mode.moving() {
+                now.saturating_duration_since(observed).as_secs_f64() + sample_age
+            } else {
+                0.0
+            };
+        let backward_seek =
+            !mode_changed && previous.is_some_and(|(last, _)| last - position > 0.5);
+        let drift = if backward_seek {
+            let drift = position_now - self.at(now);
+            *self = Self::new(position_now, now, mode);
+            drift
+        } else {
+            self.resync(position_now, now, mode)
+        };
+        self.last_plex_report = Some((position, observed));
+        Some((drift, mode_changed || backward_seek || drift.abs() > 1.5))
     }
 }
 
@@ -188,7 +239,10 @@ impl Active {
         let now = Instant::now();
         let clock = obs.map_or_else(
             || Clock::new(0.0, now, Mode::Playing),
-            |v| Clock::new(v.position, v.observed, v.mode),
+            |v| Clock {
+                last_plex_report: Some((v.position, v.observed)),
+                ..Clock::new(v.position, v.observed, v.mode)
+            },
         );
         let (filename, hdr, duration, fps) = reader.as_ref().map_or_else(
             || ("Test pattern".into(), String::new(), 120.0, 24.0),
@@ -283,7 +337,9 @@ impl Active {
             } else {
                 (stream_index + 1) as f64 / fps
             };
-            now + Duration::from_secs_f64(((next - shifted) / self.clock.rate).clamp(0.001, 0.15))
+            now + Duration::from_secs_f64(
+                ((next - shifted) / self.clock.rate(now)).clamp(0.001, 0.15),
+            )
         } else {
             now + Duration::from_millis(200)
         };
@@ -440,12 +496,11 @@ async fn run(
                             continue
                         }
                         if plex_path==obs.path && let Some(value)=active.as_mut() {
-                            let p=obs.position+if obs.mode.moving(){now.saturating_duration_since(obs.observed).as_secs_f64()}else{0.0};
-                            let mode_changed = value.clock.mode != obs.mode;
-                            let drift=value.clock.resync(p,now,obs.mode);
-                            value.meta.drift_ms=(drift*1000.0) as i64;
+                            if let Some((drift, refresh)) = value.clock.follow_plex(obs.position, obs.observed, now, obs.mode) {
+                                value.meta.drift_ms=(drift*1000.0) as i64;
+                                if refresh {value.due=now;}
+                            }
                             value.meta.error=None;
-                            if mode_changed || drift.abs() > 1.0 {value.due=now;}
                         }else if now>=retry_after || plex_path!=obs.path {
                             plex_path=obs.path.clone();
                             match Active::start(&config,&client,obs.path.clone(),Some(&obs),None,&mut active).await {
@@ -496,11 +551,60 @@ mod tests {
         let then = now + Duration::from_secs(2);
         assert_eq!(clock.at(then), 22.0);
         assert!((clock.resync(22.2, then, Mode::Playing) - 0.2).abs() < 0.001);
-        assert!(clock.rate > 1.0 && clock.at(then) == 22.0);
+        assert!(clock.rate(then) > 1.0 && clock.at(then) == 22.0);
+        let later = then + Duration::from_secs(10);
+        assert_eq!(clock.rate(later), 1.0);
+        assert!((clock.at(later) - 32.2).abs() < 0.001);
         clock.resync(8.0, then, Mode::Paused);
         assert_eq!(clock.at(then + Duration::from_secs(3)), 8.0);
         clock.resync(65.0, then, Mode::Playing);
         assert_eq!(clock.at(then), 65.0);
+    }
+
+    #[test]
+    fn plex_clock_advances_between_repeated_positions_and_handles_pause_and_seek() {
+        let start = Instant::now();
+        let mut clock = Clock::new(30.0, start, Mode::Playing);
+        clock.follow_plex(30.0, start, start, Mode::Playing);
+        for seconds in 1..10 {
+            let now = start + Duration::from_secs(seconds);
+            assert!(clock.follow_plex(30.0, now, now, Mode::Playing).is_none());
+            assert_eq!(clock.at(now), 30.0 + seconds as f64);
+        }
+        let next = start + Duration::from_secs(10);
+        assert_eq!(
+            clock.follow_plex(40.0, next, next, Mode::Playing),
+            Some((0.0, false))
+        );
+        let now = next + Duration::from_secs(1);
+        assert_eq!(
+            clock.follow_plex(40.0, now, now, Mode::Paused),
+            Some((-1.0, true))
+        );
+        let seek = now + Duration::from_secs(1);
+        assert_eq!(
+            clock.follow_plex(20.0, seek, seek, Mode::Playing),
+            Some((-20.0, true))
+        );
+    }
+
+    #[test]
+    fn plex_clock_accounts_for_the_poll_window_between_fresh_reports() {
+        let start = Instant::now();
+        let mut clock = Clock::new(20.0, start, Mode::Playing);
+        clock.follow_plex(20.0, start, start, Mode::Playing);
+        let before = start + Duration::from_millis(9_875);
+        assert!(
+            clock
+                .follow_plex(20.0, before, before, Mode::Playing)
+                .is_none()
+        );
+        let after = start + Duration::from_millis(10_125);
+        let (drift, seek) = clock
+            .follow_plex(30.0, after, after, Mode::Playing)
+            .unwrap();
+        assert!(drift.abs() < 0.001 && !seek);
+        assert_eq!(clock.rate(after), 1.0);
     }
 
     #[tokio::test]
