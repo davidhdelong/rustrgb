@@ -16,7 +16,6 @@ const SWEEP_TRAVEL_MS: u32 = DURATION_MS as u32 - BLEND_MS;
 const SCALE: u32 = 1_024;
 const RAINBOW_END_MS: u32 = 2_200;
 const RAINBOW_EDGE_MS: u32 = 420;
-const BURST_END_MS: u32 = 3_700;
 const BURST_EDGE_MS: u32 = 400;
 
 pub type Pixel = [u8; 4];
@@ -108,7 +107,7 @@ impl Sweep {
         self.power_on
             && self
                 .started
-                .is_some_and(|start| now_ms.saturating_sub(start) <= u64::from(BURST_END_MS))
+                .is_some_and(|start| now_ms.saturating_sub(start) < u64::from(RAINBOW_END_MS))
     }
 
     pub fn cancel(&mut self) {
@@ -182,16 +181,6 @@ impl Sweep {
         count: usize,
         mut write: impl FnMut(usize, FinePixel),
     ) {
-        let white = [0, 0, 0, 255 * SUBSTEPS];
-        if elapsed >= BURST_END_MS {
-            let blend = smooth_blend(elapsed - BURST_END_MS, DURATION_MS as u32 - BURST_END_MS);
-            let sample = blend_pixel(white, target, blend);
-            for index in 0..count {
-                write(index, sample);
-            }
-            return;
-        }
-
         let last = count.saturating_sub(1);
         for index in 0..count {
             let distance = index.min(last - index);
@@ -207,10 +196,10 @@ impl Sweep {
                 } else {
                     SWEEP_TRAVEL_MS - position
                 };
-                let travel_ms = BURST_END_MS - RAINBOW_END_MS - BURST_EDGE_MS;
+                let travel_ms = DURATION_MS as u32 - RAINBOW_END_MS - BURST_EDGE_MS;
                 let start = RAINBOW_END_MS + from_center * travel_ms / SWEEP_TRAVEL_MS;
                 let blend = smooth_blend(elapsed.saturating_sub(start), BURST_EDGE_MS);
-                blend_pixel(rainbow, white, blend)
+                blend_pixel(rainbow, target, blend)
             };
             write(index, sample);
         }
@@ -478,8 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn power_on_brings_color_in_and_white_out_before_fading_to_the_target() {
-        let white = [0, 0, 0, 255];
+    fn power_on_sweeps_rainbow_inward_and_selected_color_outward() {
         let target = [32, 0, 175, 20];
         let mut sweep = Sweep::new();
         for count in [5, 6] {
@@ -507,16 +495,16 @@ mod tests {
             assert!(
                 frame[first_center..=last_center]
                     .iter()
-                    .all(|pixel| *pixel == white)
+                    .all(|pixel| *pixel == target)
             );
             assert_eq!(frame[0], full_rainbow[0]);
             assert_eq!(frame[count - 1], full_rainbow[count - 1]);
 
-            sweep.render(u64::from(BURST_END_MS), target, frame);
-            assert!(frame.iter().all(|pixel| *pixel == white));
-            sweep.render(4_350, target, frame);
-            assert_eq!(frame[0], [16, 0, 87, 137]);
-            assert!(frame.iter().all(|pixel| *pixel == frame[0]));
+            sweep.render(DURATION_MS - u64::from(BURST_EDGE_MS / 2), target, frame);
+            assert_eq!(frame[0], [16, 82, 87, 10]);
+            assert_eq!(frame[0], frame[count - 1]);
+            assert_eq!(frame[first_center], target);
+            assert!(sweep.is_active());
             sweep.render(DURATION_MS, target, frame);
             assert!(frame.iter().all(|pixel| *pixel == target));
             assert!(!sweep.is_active());
@@ -530,10 +518,11 @@ mod tests {
         sweep.start_power_on(&frame, 100);
         sweep.render(100, [0; 4], &mut frame);
         assert_eq!(frame, [[1, 2, 3, 4]; 2]);
-        assert!(sweep.can_update_power_on_target(3_800));
-        assert!(!sweep.can_update_power_on_target(3_801));
-        sweep.render(2_700, [0; 4], &mut frame);
-        assert_eq!(frame, [[0, 0, 0, 255]; 2]);
+        assert!(sweep.can_update_power_on_target(100 + u64::from(RAINBOW_END_MS) - 1));
+        assert!(!sweep.can_update_power_on_target(100 + u64::from(RAINBOW_END_MS)));
+        let target = [0, 0, 0, 40];
+        sweep.render(2_700, target, &mut frame);
+        assert_eq!(frame, [target; 2]);
         let displayed = frame;
         sweep.start(&displayed, 2_700);
         sweep.render(2_700, [0; 4], &mut frame);
