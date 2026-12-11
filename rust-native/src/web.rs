@@ -351,6 +351,11 @@ async fn exchange(
                         400,
                         page("Enter an Alexa device name between 1 and 32 bytes.", false),
                     )
+                } else if name == settings.alexa_name {
+                    html(
+                        200,
+                        settings_page(&settings, ip, "Alexa name is already set."),
+                    )
                 } else {
                     let mut changed = settings.clone();
                     changed.alexa_name = name.to_string();
@@ -598,8 +603,7 @@ async fn exchange(
                 match (shown, edited) {
                     (Some(_), Some(_)) if field(&values, "toggle_power") == "1" => {
                         let mut light = light.borrow_mut();
-                        let on = !light.effective_on();
-                        light.set_hue_power(on);
+                        light.toggle_power();
                         if wants_json {
                             json_reply(200, light.wled())
                         } else {

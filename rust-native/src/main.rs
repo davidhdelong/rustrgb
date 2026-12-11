@@ -10,7 +10,10 @@ use core::{
 };
 
 use embassy_executor::Spawner;
-use embassy_futures::{join::join4, select::select};
+use embassy_futures::{
+    join::join4,
+    select::{Either3, select, select3},
+};
 use embassy_net::{
     Config as NetConfig, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
@@ -36,7 +39,7 @@ use esp_hal::{
 use esp_println::println;
 use esp_radio::wifi::{
     AuthenticationMethod, Config, ControllerConfig, Interface, PowerSaveMode, WifiController,
-    ap::AccessPointConfig, sta::StationConfig,
+    WifiError, ap::AccessPointConfig, sta::StationConfig,
 };
 use esp_storage::FlashStorage;
 use static_cell::StaticCell;
@@ -101,7 +104,13 @@ async fn main(spawner: Spawner) -> ! {
     let rng = Rng::new();
     let bridge = Bridge::new(efuse::base_mac_address().as_bytes().try_into().unwrap());
     let ap_ssid = format!("WLED-Solid-{}", &bridge.mac[6..]);
-    let mut wifi_status = "";
+    let mut wifi_status = match (settings.wifi_trial_incomplete, settings.wifi.is_some()) {
+        (true, true) => "The last Wi-Fi change did not complete. Using the previous network.",
+        (true, false) => {
+            "The last Wi-Fi change did not complete. Enter your network details again."
+        }
+        (false, _) => "",
+    };
     let pending = match settings.begin_wifi_trial(|fallback| store.save(fallback)) {
         Ok(pending) => pending,
         Err(error) => {
@@ -171,11 +180,14 @@ async fn main(spawner: Spawner) -> ! {
     );
     spawner.spawn(net_task(runner).unwrap());
     if let Some(candidate) = pending {
-        let fallback = if with_timeout(Duration::from_secs(40), join_station(&mut wifi, stack))
-            .await
-            .is_err()
-        {
-            Some("The new connection failed. Using the previous network.")
+        let fallback = if !matches!(
+            with_timeout(Duration::from_secs(40), join_station(&mut wifi, stack)).await,
+            Ok(Ok(()))
+        ) {
+            // The trial was removed from flash before connecting. Restart the radio
+            // with the saved network in case the timed-out join is still in progress.
+            println!("The Wi-Fi trial did not complete; restarting with the saved settings.");
+            esp_hal::system::software_reset();
         } else {
             match settings.commit_wifi_trial(candidate, |connected| store.save(connected)) {
                 Ok(()) => {
@@ -240,11 +252,27 @@ async fn main(spawner: Spawner) -> ! {
                 core::future::pending::<()>().await;
             } else {
                 loop {
-                    join_station(&mut wifi, stack).await;
+                    if join_station(&mut wifi, stack).await.is_err() {
+                        println!("Wi-Fi driver did not recover; restarting");
+                        esp_hal::system::software_reset();
+                    }
                     if let Some(ip) = stack.config_v4() {
                         println!("{NAME} ready at http://{}/", ip.address.address());
                     }
-                    select(stack.wait_link_down(), serve_discovery(stack, &bridge)).await;
+                    match select3(
+                        wifi.wait_for_disconnect_async(),
+                        stack.wait_config_down(),
+                        serve_discovery(stack, &bridge),
+                    )
+                    .await
+                    {
+                        Either3::First(Ok(info)) => {
+                            println!("Wi-Fi disconnected: {:?} (RSSI {})", info.reason, info.rssi);
+                        }
+                        Either3::First(Err(error)) => println!("Wi-Fi link lost: {error:?}"),
+                        Either3::Second(()) => println!("Wi-Fi lost its IPv4 configuration"),
+                        Either3::Third(_) => unreachable!(),
+                    }
                     if let Err(error) = stack.leave_multicast_group(SSDP) {
                         println!("Could not leave Alexa discovery group: {error:?}");
                     }
@@ -271,8 +299,9 @@ async fn main(spawner: Spawner) -> ! {
             } else {
                 loop {
                     stack.wait_config_up().await;
-                    select(
+                    select3(
                         stack.wait_link_down(),
+                        stack.wait_config_down(),
                         receive_capture(stack, &light, &capture),
                     )
                     .await;
@@ -302,7 +331,7 @@ async fn main(spawner: Spawner) -> ! {
                         *clear_wifi.borrow_mut() = true;
                     } else if since.elapsed() >= Duration::from_millis(50) {
                         let mut light = light.borrow_mut();
-                        light.on = !light.on;
+                        light.toggle_power();
                     }
                 }
                 let requested = *light.borrow();
@@ -497,20 +526,65 @@ fn access_point(ssid: &str) -> Config {
     )
 }
 
-async fn join_station(wifi: &mut WifiController<'_>, stack: Stack<'_>) {
+async fn join_station(wifi: &mut WifiController<'_>, stack: Stack<'_>) -> Result<(), ()> {
+    let mut driver_failures = 0;
     loop {
         if !wifi.is_connected() {
-            let _ = with_timeout(Duration::from_secs(15), wifi.connect_async()).await;
+            match with_timeout(Duration::from_secs(15), wifi.connect_async()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(WifiError::Disconnected(info))) => {
+                    println!(
+                        "Wi-Fi association failed: {:?} (RSSI {})",
+                        info.reason, info.rssi
+                    );
+                    driver_failures = 0;
+                }
+                Ok(Err(error)) => {
+                    println!("Wi-Fi connect command failed: {error:?}");
+                    driver_failures += 1;
+                }
+                Err(_) => {
+                    println!("Wi-Fi connect command timed out");
+                    driver_failures += 1;
+                }
+            }
         }
         if wifi.is_connected() {
-            if with_timeout(Duration::from_secs(15), stack.wait_config_up())
-                .await
-                .is_ok()
+            let ready = async {
+                stack.wait_link_up().await;
+                stack.wait_config_up().await;
+            };
+            if with_timeout(
+                Duration::from_secs(15),
+                select(wifi.wait_for_disconnect_async(), ready),
+            )
+            .await
+            .is_ok_and(|outcome| matches!(outcome, embassy_futures::select::Either::Second(())))
                 && wifi.is_connected()
+                && stack.is_link_up()
             {
-                return;
+                return Ok(());
             }
-            let _ = with_timeout(Duration::from_secs(3), wifi.disconnect_async()).await;
+
+            if wifi.is_connected() {
+                println!("Wi-Fi has no IPv4 address; reconnecting");
+                match with_timeout(Duration::from_secs(3), wifi.disconnect_async()).await {
+                    Ok(Ok(_) | Err(WifiError::NotConnected)) => driver_failures = 0,
+                    Ok(Err(error)) => {
+                        println!("Wi-Fi disconnect command failed: {error:?}");
+                        driver_failures += 1;
+                    }
+                    Err(_) => {
+                        println!("Wi-Fi disconnect command timed out");
+                        driver_failures += 1;
+                    }
+                }
+            }
+        }
+        // Ordinary association failures can continue indefinitely with the saved
+        // network. A stalled driver needs a fresh start to clear in-flight commands.
+        if driver_failures >= 3 {
+            return Err(());
         }
         Timer::after_secs(3).await;
     }

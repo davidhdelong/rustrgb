@@ -120,6 +120,11 @@ impl Light {
         self.on && self.segment_on
     }
 
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn toggle_power(&mut self) {
+        self.set_hue_power(!self.effective_on());
+    }
+
     pub(crate) fn set_hue_power(&mut self, on: bool) {
         self.on = on;
         if on {
@@ -476,6 +481,24 @@ mod tests {
         assert_eq!(light.color[..3], from_alexa.color[..3]);
         assert_eq!(light.color[3], 120);
         assert_eq!(light.brightness, 70);
+    }
+
+    #[test]
+    fn power_toggle_turns_on_a_disabled_segment_and_preserves_the_look() {
+        let mut light = Light::default();
+        light
+            .update_wled(
+                &json!({"on": true, "bri": 80, "seg": {"on": false, "col": [[32, 64, 128, 16]]}}),
+            )
+            .unwrap();
+        assert!(!light.effective_on());
+        light.toggle_power();
+        assert!(light.effective_on());
+        assert_eq!(light.brightness, 80);
+        assert_eq!(light.color, [32, 64, 128, 16]);
+        light.toggle_power();
+        assert!(!light.effective_on());
+        assert!(light.segment_on());
     }
 
     #[test]

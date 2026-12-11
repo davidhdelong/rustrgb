@@ -48,6 +48,8 @@ impl Credentials {
 pub struct Settings {
     pub wifi: Option<Credentials>,
     pub pending: Option<Credentials>,
+    #[serde(default)]
+    pub wifi_trial_incomplete: bool,
     pub alexa_name: String,
     pub update_key: String,
     #[serde(default = "default_led_count")]
@@ -73,6 +75,7 @@ impl Default for Settings {
         Self {
             wifi: None,
             pending: None,
+            wifi_trial_incomplete: false,
             alexa_name: NAME.to_string(),
             update_key: String::new(),
             led_count: default_led_count(),
@@ -92,8 +95,11 @@ impl Settings {
     ) -> Result<Option<Credentials>, SaveError> {
         let pending = self.pending.take();
         if pending.is_some() {
-            // Persist the fallback before attempting a network that may fail or lose power.
-            save(self)?;
+            // Keep the fallback and its status if the trial ends before it is committed.
+            let mut fallback = self.clone();
+            fallback.wifi_trial_incomplete = true;
+            save(&fallback)?;
+            *self = fallback;
         }
         Ok(pending)
     }
@@ -105,6 +111,7 @@ impl Settings {
     ) -> Result<(), SaveError> {
         let mut connected = self.clone();
         connected.wifi = Some(candidate);
+        connected.wifi_trial_incomplete = false;
         let result = save(&connected);
         if matches!(result, Ok(()) | Err(SaveError::Unverified)) {
             *self = connected;
@@ -191,6 +198,7 @@ impl<F: NorFlash> SettingsStore<F> {
         let mut cleared = settings.clone();
         cleared.wifi = None;
         cleared.pending = None;
+        cleared.wifi_trial_incomplete = false;
         self.save(&cleared)
     }
 
@@ -343,6 +351,7 @@ mod tests {
         let settings = Settings {
             wifi: Some(credentials("Saved")),
             pending: Some(credentials("Trial")),
+            wifi_trial_incomplete: false,
             alexa_name: "TV".into(),
             update_key: "test-key".into(),
             led_count: 120,
@@ -573,6 +582,45 @@ mod tests {
                 settings.wifi.as_ref().map(|wifi| wifi.ssid.clone()),
                 previous
             );
+        }
+    }
+
+    #[test]
+    fn wifi_trial_status_survives_reboot_and_clears_after_success_or_reset() {
+        for saved in [None, Some(credentials("saved"))] {
+            let mut settings = Settings {
+                wifi: saved,
+                pending: Some(credentials("trial")),
+                ..Settings::default()
+            };
+            let (mut store, _) = SettingsStore::open(Flash::new());
+            let candidate = settings
+                .begin_wifi_trial(|fallback| store.save(fallback))
+                .unwrap()
+                .unwrap();
+            let (mut store, mut reopened) = SettingsStore::open(store.flash);
+            assert!(reopened.wifi_trial_incomplete);
+            assert!(reopened.pending.is_none());
+            assert_eq!(
+                reopened.wifi.as_ref().map(|wifi| wifi.ssid.as_str()),
+                settings.wifi.as_ref().map(|wifi| wifi.ssid.as_str()),
+            );
+
+            reopened
+                .commit_wifi_trial(candidate, |connected| store.save(connected))
+                .unwrap();
+            let (mut store, mut reopened) = SettingsStore::open(store.flash);
+            assert!(!reopened.wifi_trial_incomplete);
+            assert_eq!(reopened.wifi.as_ref().unwrap().ssid, "trial");
+
+            reopened.pending = Some(credentials("another trial"));
+            reopened
+                .begin_wifi_trial(|fallback| store.save(fallback))
+                .unwrap();
+            store.clear_wifi(&reopened).unwrap();
+            let (_, reopened) = SettingsStore::open(store.flash);
+            assert!(!reopened.wifi_trial_incomplete);
+            assert!(reopened.wifi.is_none());
         }
     }
 
