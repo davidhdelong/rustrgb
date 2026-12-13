@@ -30,21 +30,40 @@ use rustrgb_vision::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
-    let check = first
-        .as_deref()
-        .is_some_and(|value| value == "--check-config");
+    let mut save_path = None;
+    let mut check = false;
+    let mut recovered = false;
     let config = match first.as_deref() {
-        Some(value) if value == "--config" || check => Config::read(Path::new(
-            &args.next().ok_or("a JSON file path is required")?,
-        ))?,
+        Some(value) if value == "--config" => {
+            let path = args.next().ok_or("a JSON file path is required")?;
+            let (config, used_backup) = Config::read_for_startup(Path::new(&path))?;
+            recovered = used_backup;
+            if recovered {
+                eprintln!(
+                    "Startup configuration is missing or damaged. Using its previous version with UDP output disabled."
+                );
+            }
+            config
+        }
+        Some(value) if value == "--check-config" || value == "--apply-config" => {
+            check = true;
+            let path = args.next().ok_or("a JSON file path is required")?;
+            if value == "--apply-config" {
+                save_path = Some(
+                    args.next()
+                        .ok_or("a destination configuration path is required")?,
+                );
+            }
+            Config::read(Path::new(&path))?
+        }
         Some(value) if value == "--help" => {
             println!(
-                "Usage: rustrgb-vision [--config FILE | --check-config FILE]\nDefault: synthetic camera, UDP output disabled."
+                "Usage: rustrgb-vision [--config FILE | --check-config FILE | --apply-config INPUT DESTINATION]\nDefault: synthetic camera, UDP output disabled."
             );
             return Ok(());
         }
         None => Config::default(),
-        _ => return Err("expected --config FILE, --check-config FILE or --help".into()),
+        _ => return Err("expected --config, --check-config, --apply-config or --help".into()),
     };
     if args.next().is_some() {
         return Err("unexpected argument".into());
@@ -244,6 +263,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings: config.black_bars,
         });
     }
+    if let Some(path) = save_path {
+        Config::from_json(&serde_json::to_vec(&startup_config)?)?.save(Path::new(&path))?;
+        println!("Configuration validated and saved. Restart Vision to apply it.");
+        return Ok(());
+    }
     if check {
         println!("Configuration and selected calibration validated.");
         return Ok(());
@@ -282,6 +306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "height": size[1],
         "requested_fps": requested_fps,
         "output_enabled": config.output_enabled,
+        "configuration_recovered": recovered,
         "destination": config.destination,
         "counts": config.counts,
         "start_index": config.start_index,

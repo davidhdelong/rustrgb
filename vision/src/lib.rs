@@ -1,3 +1,4 @@
+mod atomic_file;
 pub mod bars;
 pub mod calibration;
 #[cfg(target_os = "linux")]

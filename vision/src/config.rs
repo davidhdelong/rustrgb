@@ -130,17 +130,70 @@ impl Default for Config {
 
 impl Config {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
+        Self::from_json(&read_bytes(path)?)
+    }
+
+    /// Read the primary or, if damaged or missing, its last validated backup.
+    pub fn read_for_startup(path: &Path) -> io::Result<(Self, bool)> {
+        match Self::read(path) {
+            Ok(config) => Ok((config, false)),
+            Err(error) if missing_or_invalid(&error) => {
+                match Self::read(&sidecar(path, ".previous")?) {
+                    Ok(mut backup) => {
+                        backup.output_enabled = false;
+                        Ok((backup, true))
+                    }
+                    Err(backup_error) => Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "could not load configuration ({error}) or its backup ({backup_error})"
+                        ),
+                    )),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Save a validated configuration and retain the previous valid version.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+                io::ErrorKind::InvalidInput,
                 "configuration exceeds 1 MiB",
             ));
         }
-        Self::from_json(&bytes)
+        Self::from_json(&bytes)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sidecar(path, ".lock")?)?;
+        lock.lock()?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "configuration destination must be a regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let previous = read_bytes(path).and_then(|bytes| {
+            Self::from_json(&bytes)?;
+            Ok(bytes)
+        });
+        match previous {
+            Ok(bytes) => crate::atomic_file::write(&sidecar(path, ".previous")?, &bytes)?,
+            Err(error) if missing_or_invalid(&error) => {}
+            Err(error) => return Err(error),
+        }
+        crate::atomic_file::write(path, &bytes)
     }
 
     pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
@@ -284,6 +337,42 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration exceeds 1 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn missing_or_invalid(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn sidecar(path: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration file name is required",
+        )
+    })?;
+    let mut name = name.to_os_string();
+    name.push(suffix);
+    Ok(path.with_file_name(name))
 }
 
 #[cfg(all(test, target_os = "linux"))]

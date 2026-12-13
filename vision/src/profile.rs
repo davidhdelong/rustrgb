@@ -184,23 +184,8 @@ impl Store {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         std::fs::create_dir_all(&self.directory)?;
-        let temporary = self.directory.join(format!(".{}.tmp", random_id()?));
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let result = (|| {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, path)?;
-            File::open(&self.directory)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
+        crate::atomic_file::write(path, bytes)
     }
 }
 

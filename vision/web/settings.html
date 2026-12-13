@@ -13,12 +13,13 @@
     <div class="panels">
       <section>
         <h2>Startup configuration</h2>
+        <p id="recovery" role="status" hidden></p>
         <dl id="settings"></dl>
         <button id="backup" disabled>Download backup</button>
       </section>
       <section>
         <h2>Restore from a file</h2>
-        <p>Check a JSON file and download an updated copy. Applying it requires replacing the startup file and restarting Vision.</p>
+        <p>Check a JSON file and download an updated copy. Apply it with the Vision --apply-config command, then restart Vision.</p>
         <label>Configuration <input id="file" type="file" accept=".json,application/json"></label>
         <button id="validated" disabled>Download validated copy</button>
         <p id="status" role="status"></p>

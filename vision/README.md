@@ -55,7 +55,13 @@ Use **Settings** to download the startup configuration. The same page validates 
 vision/target/release/rustrgb-vision --check-config /path/to/config.json
 ```
 
-The check exits without starting capture, binding HTTP, or connecting UDP. Save a copy of the profile directory separately to back up saved calibrations and the selected profile.
+The check exits without starting capture, binding HTTP, or connecting UDP. To validate and atomically replace the startup file, run the following with access to its directory, then restart Vision.
+
+```sh
+vision/target/release/rustrgb-vision --apply-config vision-config-validated.json /path/to/config.json
+```
+
+Vision retains the previous valid configuration as `config.json.previous`. If the startup file is missing or damaged, Vision can start from that backup with UDP output disabled. Settings reports recovery, and the damaged file is available for inspection. To restore the backup explicitly, use it as the input to `--apply-config`. The command preserves the permissions of an existing destination. Save a copy of the profile directory separately to back up saved calibrations and the selected profile.
 
 ## Prepare for future installation
 

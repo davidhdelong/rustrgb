@@ -44,6 +44,15 @@ fetch("/api/v1/config").then(response => {
   $("backup").disabled = false;
 }).catch(error => { $("status").textContent = error.message; });
 
+fetch("/api/v1/mode").then(response => {
+  if (!response.ok) return null;
+  return response.json();
+}).then(mode => {
+  if (!mode?.configuration_recovered) return;
+  $("recovery").textContent = "Vision started from the previous configuration with UDP output disabled because the startup file was missing or damaged.";
+  $("recovery").hidden = false;
+}).catch(() => {});
+
 $("file").addEventListener("change", async () => {
   const id = ++ticket;
   normalized = null;
