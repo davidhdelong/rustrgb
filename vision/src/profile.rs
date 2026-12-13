@@ -48,12 +48,14 @@ impl Profile {
                     &*self.capture.encoding,
                     &self.capture.device
                 ),
-                ("synthetic", "linear_rgb", None)
+                ("synthetic", "linear_rgb", _)
                     | ("v4l2", "mjpeg" | "yuyv", Some(_))
                     | ("file", "mjpeg", Some(_))
             )
             || self.capture.device.as_deref().is_some_and(|path| {
                 (self.capture.backend == "v4l2" && !path.starts_with("/dev/"))
+                    || (self.capture.backend == "synthetic"
+                        && !path.starts_with("simulation:equidistant:"))
                     || path.is_empty()
                     || path.len() > 512
                     || path.chars().any(char::is_control)

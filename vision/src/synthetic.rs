@@ -1,10 +1,65 @@
 //! Deterministic optical simulation of a flat screen viewed through a fisheye.
 use crate::calibration::{Mesh, Point};
 
-const SCREEN_WIDTH: f32 = 2170.0;
-const SCREEN_HEIGHT: f32 = 1220.0;
-const CAMERA_DISTANCE: f32 = 152.4;
-const CAMERA_ABOVE: f32 = 65.0;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Geometry {
+    pub screen_mm: [f32; 2],
+    pub distance_mm: f32,
+    pub above_mm: f32,
+    pub horizontal_offset_mm: f32,
+    pub horizontal_fov_deg: f32,
+    pub tilt_deg: f32,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            screen_mm: [2170.0, 1220.0],
+            distance_mm: 152.4,
+            above_mm: 65.0,
+            horizontal_offset_mm: 0.0,
+            horizontal_fov_deg: 200.0,
+            tilt_deg: 55.0,
+        }
+    }
+}
+
+impl Geometry {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self
+            .screen_mm
+            .into_iter()
+            .all(|side| (10.0..=10_000.0).contains(&side))
+            && (1.0..=20_000.0).contains(&self.distance_mm)
+            && (-10_000.0..=10_000.0).contains(&self.above_mm)
+            && (-10_000.0..=10_000.0).contains(&self.horizontal_offset_mm)
+            && (30.0..=240.0).contains(&self.horizontal_fov_deg)
+            && (-90.0..=90.0).contains(&self.tilt_deg)
+        {
+            Ok(())
+        } else {
+            Err("invalid synthetic camera geometry")
+        }
+    }
+
+    pub fn identity(self) -> Option<String> {
+        if self == Self::default() {
+            return None;
+        }
+        let [width, height] = self.screen_mm;
+        Some(format!(
+            "simulation:equidistant:{width}:{height}:{}:{}:{}:{}:{}",
+            self.distance_mm,
+            self.above_mm,
+            self.horizontal_offset_mm,
+            self.horizontal_fov_deg,
+            self.tilt_deg
+        ))
+    }
+}
 
 pub type Rgb = [f32; 3];
 
@@ -70,12 +125,14 @@ impl Effects {
     }
 }
 
+#[derive(Clone)]
 pub struct Camera {
+    geometry: Geometry,
     size: [u32; 2],
     focal: f32,
     sin: f32,
     cos: f32,
-    screen_coordinates: Vec<Option<Point>>,
+    screen_coordinates: Arc<Vec<Option<Point>>>,
     seed: u64,
 }
 
@@ -86,21 +143,35 @@ impl Camera {
         tilt: f32,
         seed: u64,
     ) -> Result<Self, &'static str> {
-        if size.contains(&0)
-            || size.into_iter().any(|side| side > 4096)
-            || !(30.0..=240.0).contains(&horizontal_fov)
-            || !(-90.0..=90.0).contains(&tilt)
-        {
-            return Err("invalid synthetic camera configuration");
+        Self::with_geometry(
+            size,
+            Geometry {
+                horizontal_fov_deg: horizontal_fov,
+                tilt_deg: tilt,
+                ..Geometry::default()
+            },
+            seed,
+        )
+    }
+
+    pub fn with_geometry(
+        size: [u32; 2],
+        geometry: Geometry,
+        seed: u64,
+    ) -> Result<Self, &'static str> {
+        geometry.validate()?;
+        if size.contains(&0) || size.into_iter().any(|side| side > 4096) {
+            return Err("invalid synthetic camera dimensions");
         }
-        let (sin, cos) = tilt.to_radians().sin_cos();
-        let focal = size[0] as f32 / horizontal_fov.to_radians();
+        let (sin, cos) = geometry.tilt_deg.to_radians().sin_cos();
+        let focal = size[0] as f32 / geometry.horizontal_fov_deg.to_radians();
         let mut camera = Self {
+            geometry,
             size,
             focal,
             sin,
             cos,
-            screen_coordinates: Vec::new(),
+            screen_coordinates: Arc::default(),
             seed,
         };
         let mut mapping = Vec::with_capacity(size[0] as usize * size[1] as usize);
@@ -112,7 +183,7 @@ impl Camera {
                 }));
             }
         }
-        camera.screen_coordinates = mapping;
+        camera.screen_coordinates = Arc::new(mapping);
         Ok(camera)
     }
 
@@ -121,12 +192,16 @@ impl Camera {
     }
 
     pub fn project(&self, screen: Point) -> Option<Point> {
-        let world_x = (screen.x - 0.5) * SCREEN_WIDTH;
-        let world_y = CAMERA_ABOVE + screen.y * SCREEN_HEIGHT;
-        let camera_y = world_y * self.cos - CAMERA_DISTANCE * self.sin;
-        let camera_z = world_y * self.sin + CAMERA_DISTANCE * self.cos;
+        let [width, height] = self.geometry.screen_mm;
+        let world_x = (screen.x - 0.5) * width - self.geometry.horizontal_offset_mm;
+        let world_y = self.geometry.above_mm + screen.y * height;
+        let camera_y = world_y * self.cos - self.geometry.distance_mm * self.sin;
+        let camera_z = world_y * self.sin + self.geometry.distance_mm * self.cos;
         let radius = world_x.hypot(camera_y);
         let scale = if radius == 0.0 {
+            if camera_z <= 0.0 {
+                return None;
+            }
             0.0
         } else {
             self.focal * radius.atan2(camera_z) / radius
@@ -147,6 +222,9 @@ impl Camera {
         let dy = pixel.y - cy;
         let radius = dx.hypot(dy);
         let theta = radius / self.focal;
+        if theta >= std::f32::consts::PI {
+            return None;
+        }
         let radial = if radius == 0.0 {
             0.0
         } else {
@@ -158,10 +236,12 @@ impl Camera {
         if world_z <= 0.0 {
             return None;
         }
-        let scale = CAMERA_DISTANCE / world_z;
+        let scale = self.geometry.distance_mm / world_z;
+        let [width, height] = self.geometry.screen_mm;
         let screen = Point {
-            x: 0.5 + dx * radial * scale / SCREEN_WIDTH,
-            y: ((camera_y * self.cos + camera_z * self.sin) * scale - CAMERA_ABOVE) / SCREEN_HEIGHT,
+            x: 0.5 + (dx * radial * scale + self.geometry.horizontal_offset_mm) / width,
+            y: ((camera_y * self.cos + camera_z * self.sin) * scale - self.geometry.above_mm)
+                / height,
         };
         ((0.0..=1.0).contains(&screen.x) && (0.0..=1.0).contains(&screen.y)).then_some(screen)
     }
@@ -194,7 +274,7 @@ impl Camera {
         frame.resize(self.screen_coordinates.len(), [0.0; 3]);
         let mut random = (self.seed ^ sequence).wrapping_add(1);
         let flicker = 1.0 + effects.flicker * (seconds * std::f32::consts::TAU * 59.94).sin();
-        for (pixel, location) in frame.iter_mut().zip(&self.screen_coordinates) {
+        for (pixel, location) in frame.iter_mut().zip(self.screen_coordinates.iter()) {
             let Some(p) = location else {
                 *pixel = [0.0; 3];
                 continue;
@@ -270,5 +350,67 @@ pub(crate) fn pattern_color(pattern: Pattern, p: Point) -> Rgb {
             ];
             BARS[((p.x * 6.) as usize).min(5)]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_mount_projects_and_unprojects_consistently() {
+        let geometry = Geometry {
+            screen_mm: [1200., 750.],
+            horizontal_offset_mm: 220.,
+            distance_mm: 650.,
+            above_mm: 45.,
+            horizontal_fov_deg: 110.,
+            tilt_deg: 25.,
+        };
+        let camera = Camera::with_geometry([640, 480], geometry, 123).unwrap();
+        let reference = Camera::with_geometry(
+            [640, 480],
+            Geometry {
+                horizontal_offset_mm: 0.,
+                ..geometry
+            },
+            123,
+        )
+        .unwrap();
+        for screen in [Point { x: 0.25, y: 0.23 }, Point { x: 0.67, y: 0.76 }] {
+            let pixel = camera.project(screen).unwrap();
+            assert!(pixel.x < reference.project(screen).unwrap().x);
+            let round_trip = camera.unproject(pixel).unwrap();
+            assert!((screen.x - round_trip.x).abs() < 0.00001);
+            assert!((screen.y - round_trip.y).abs() < 0.00001);
+        }
+        assert_ne!(geometry.identity(), reference.geometry.identity());
+        assert_eq!(Geometry::default().identity(), None);
+    }
+
+    #[test]
+    fn narrower_lens_leaves_missing_calibration_points() {
+        let camera = Camera::with_geometry(
+            [640, 480],
+            Geometry {
+                horizontal_fov_deg: 115.,
+                ..Geometry::default()
+            },
+            42,
+        )
+        .unwrap();
+        let coverage = camera.calibration(17, 11).unwrap().coverage();
+        assert!(coverage.missing_points > 0);
+        assert!(coverage.valid_triangles > 0);
+        let mut frame = Vec::new();
+        camera.render(
+            Pattern::Solid([0.5; 3]),
+            Effects::default(),
+            0,
+            0.,
+            &mut frame,
+        );
+        assert!(frame.contains(&[0.5; 3]));
+        assert!(frame.contains(&[0.; 3]));
     }
 }

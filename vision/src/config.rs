@@ -18,7 +18,7 @@ use crate::{
     output::CONTROLLER_MAX_LEDS,
     sampling::{Method, Zone, perimeter},
     scenario::{Faults, Scenario},
-    synthetic::Effects,
+    synthetic::{Effects, Geometry},
     temporal::{Filter, Timing},
 };
 
@@ -63,6 +63,10 @@ pub enum Camera {
         #[serde(default)]
         effects: Effects,
         #[serde(default)]
+        geometry: Geometry,
+        #[serde(default = "default_seed")]
+        seed: u64,
+        #[serde(default)]
         faults: Faults,
     },
     File {
@@ -91,6 +95,10 @@ pub enum PixelFormat {
     Yuyv,
 }
 
+const fn default_seed() -> u64 {
+    42
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -99,6 +107,8 @@ impl Default for Config {
                 size: [640, 480],
                 fps: 60,
                 effects: Effects::default(),
+                geometry: Geometry::default(),
+                seed: default_seed(),
                 faults: Faults::default(),
             },
             counts: [86, 49, 86, 49],
@@ -295,9 +305,12 @@ impl Config {
                 size,
                 fps,
                 effects,
+                geometry,
                 faults,
+                ..
             } => {
                 effects.validate()?;
+                geometry.validate()?;
                 Scenario::new(Instant::now(), faults.clone())?;
                 (*size, *fps)
             }

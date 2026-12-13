@@ -106,6 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             size,
             fps,
             effects,
+            geometry,
+            seed,
             faults,
         } => {
             effects.validate()?;
@@ -117,10 +119,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .max(period * 2 + Duration::from_millis(50));
             }
             let scenario = Scenario::new(Instant::now(), faults)?;
-            let camera = synthetic::Camera::new(size, 200.0, 55.0, 42)?;
+            let camera = synthetic::Camera::with_geometry(size, geometry, seed)?;
             let capture = CaptureIdentity {
                 backend: "synthetic".into(),
-                device: None,
+                device: geometry.identity(),
                 size,
                 encoding: "linear_rgb".into(),
             };
@@ -134,10 +136,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if scenario.offline(Instant::now()) {
                         return Err(io::ErrorKind::NotConnected.into());
                     }
-                    let camera =
-                        synthetic::Camera::new(size, 200.0, 55.0, 42).map_err(io::Error::other)?;
                     Ok(Box::new(
-                        SyntheticSource::new(camera, period, effects)
+                        SyntheticSource::new(camera.clone(), period, effects)
                             .with_calibration(simulation_session.clone())
                             .with_scenario(scenario.clone()),
                     ))
