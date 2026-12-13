@@ -165,6 +165,7 @@ pub struct Snapshot {
     pub before_color: Vec<Option<[u8; 3]>>,
     pub color_revision: u64,
     pub preview_revision: u64,
+    pub identifying_led: Option<usize>,
     pub profile_name: Option<String>,
     #[serde(skip)]
     pub preview: Option<Arc<[u8]>>,
@@ -282,6 +283,7 @@ impl Snapshots {
         {
             let mut stale = (*snapshot).clone();
             stale.live = false;
+            stale.identifying_led = None;
             stale.leds.clear();
             stale.before_color.clear();
             stale.preview = None;
@@ -325,7 +327,35 @@ impl ColorControl {
     }
 }
 
+#[derive(Clone)]
+pub struct LedIdentification {
+    count: usize,
+    request: Arc<Mutex<Option<(usize, Instant)>>>,
+}
+
+impl LedIdentification {
+    pub fn start(&self, index: usize) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        *self.request.lock().unwrap() = Some((index, Instant::now() + Duration::from_secs(2)));
+        true
+    }
+
+    pub fn cancel(&self) {
+        *self.request.lock().unwrap() = None;
+    }
+
+    fn active(&self, now: Instant) -> Option<usize> {
+        self.request
+            .lock()
+            .unwrap()
+            .and_then(|(index, expires)| (now < expires).then_some(index))
+    }
+}
+
 pub struct Worker {
+    identification: LedIdentification,
     latest: Snapshots,
     calibration_update: CalibrationUpdate,
     color_control: ColorControl,
@@ -410,6 +440,11 @@ impl Worker {
         let stop = Arc::clone(&shutdown);
         let frame_deadline = options.camera_timeout.max(Duration::from_secs(1));
         let publish_deadline = options.camera_timeout + frame_deadline;
+        let identification = LedIdentification {
+            count: map.zones().len(),
+            request: Arc::default(),
+        };
+        let identify = identification.clone();
         let task = thread::Builder::new()
             .name("vision-light".into())
             .spawn(move || {
@@ -433,6 +468,7 @@ impl Worker {
                 let mut rgb = vec![[0; 3]; count];
                 let mut transmitted = vec![[0; 3]; count];
                 let mut sending = false;
+                let mut sent_identification = false;
                 let mut next_output = Instant::now();
                 let mut next_preview = next_output;
                 let mut calibration_active = false;
@@ -506,6 +542,9 @@ impl Worker {
                                         sending = false;
                                     }
                                     calibration_active = active;
+                                    if active {
+                                        identify.cancel();
+                                    }
                                 }
                                 if let Some((detector, geometry)) = &mut adaptive
                                     && let Some(crop) = detector.update(start, &pixels)
@@ -562,6 +601,15 @@ impl Worker {
                                     stats.last_error = Some(message.into());
                                     break;
                                 }
+                                stats.identifying_led = if calibration_active {
+                                    None
+                                } else {
+                                    identify.active(Instant::now())
+                                };
+                                if let Some(index) = stats.identifying_led {
+                                    stats.leds.fill(Some([0; 3]));
+                                    stats.leds[index] = Some([48, 0, 0]);
+                                }
                                 if !calibration_active
                                     && start >= next_output
                                     && let Some(output) = &mut output
@@ -581,6 +629,7 @@ impl Worker {
                                             stats.sent += 1;
                                             transmitted.copy_from_slice(&rgb);
                                             sending = true;
+                                            sent_identification = stats.identifying_led.is_some();
                                         }
                                         Err(error) => {
                                             stats.network_errors += 1;
@@ -619,6 +668,8 @@ impl Worker {
                     active = None;
                     stats.crop = Crop::default();
                     stats.sampling_map = Some(Arc::clone(&map));
+                    identify.cancel();
+                    stats.identifying_led = None;
                     stats.live = false;
                     stats.leds.clear();
                     stats.before_color.clear();
@@ -629,7 +680,7 @@ impl Worker {
                     if sending && let Some(output) = &mut output {
                         if !stop.load(Ordering::Relaxed) {
                             let duration = options.on_camera_loss.duration();
-                            if !duration.is_zero() {
+                            if !duration.is_zero() && !sent_identification {
                                 stats.camera_fallback = Some(options.on_camera_loss);
                                 publish(&stats);
                                 loop {
@@ -664,7 +715,8 @@ impl Worker {
                                 }
                             }
                         }
-                        if !stop.load(Ordering::Relaxed)
+                        if sent_identification
+                            || !stop.load(Ordering::Relaxed)
                             || matches!(options.on_shutdown, ShutdownPolicy::Release)
                         {
                             if let Err(error) = output.stop() {
@@ -686,6 +738,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            identification,
             latest: Snapshots(latest, publish_deadline),
             calibration_update,
             color_control,
@@ -714,6 +767,10 @@ impl Worker {
 
     pub fn calibration_update(&self) -> CalibrationUpdate {
         self.calibration_update.clone()
+    }
+
+    pub fn identification(&self) -> LedIdentification {
+        self.identification.clone()
     }
 
     pub fn snapshots(&self) -> Snapshots {

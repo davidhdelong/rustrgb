@@ -11,6 +11,7 @@ const edges = {
 let mode;
 let zones = [];
 let leds = [];
+let identifyingLed;
 let revision;
 let image;
 let pixels;
@@ -37,7 +38,7 @@ function draw() {
   zones.forEach((zone, i) => {
     const [x, y] = map(center(zone));
     const rgb = leds[i];
-    ctx.fillStyle = zone.enabled && rgb
+    ctx.fillStyle = (zone.enabled || i === identifyingLed) && rgb
       ? `rgb(${rgb.map(v => Math.round(255 * (v / 255) ** (1 / 2.2))).join(",")})`
       : "#344559";
     ctx.beginPath();
@@ -193,14 +194,41 @@ fetch("/api/v1/mode").then(response => {
   return response.json();
 }).then(data => {
   mode = data;
+  $("identify-index").max = data.led_layout.length - 1;
+  $("identify-status").textContent = data.output_enabled ? "" : "UDP output is disabled. Identification appears in the diagram.";
   zones = structuredClone(data.led_layout);
   $("led").max = zones.length - 1;
   showSelection();
 }).catch(error => { $("status").textContent = error.message; });
 
+$("identify").addEventListener("click", async () => {
+  const input = $("identify-index");
+  if (!input.value || !input.reportValidity()) return;
+  try {
+    const response = await fetch(`/api/v1/layout/${input.valueAsNumber}/identify`, {method:"POST"});
+    if (!response.ok) throw new Error("Identification requires live capture and an idle calibration session.");
+  } catch (error) { $("identify-status").textContent = error.message; }
+});
+$("identify-stop").addEventListener("click", async () => {
+  try {
+    const response = await fetch("/api/v1/layout/identify", {method:"DELETE"});
+    if (!response.ok) throw new Error("Could not stop identification.");
+  } catch (error) { $("identify-status").textContent = error.message; }
+});
+
 new EventSource("/api/v1/events").addEventListener("status", async event => {
   const status = JSON.parse(event.data);
   leds = status.leds;
+  identifyingLed = status.identifying_led;
+  $("identify").disabled = !mode || !status.live;
+  $("identify-stop").disabled = status.identifying_led == null;
+  if (status.identifying_led != null) {
+    $("identify-status").textContent = `Identifying active strip index ${status.identifying_led}.`;
+    $("identify-status").dataset.active = "true";
+  } else if ($("identify-status").dataset.active) {
+    $("identify-status").textContent = "Identification ended.";
+    delete $("identify-status").dataset.active;
+  }
   draw();
   if (!status.live) {
     image?.close();

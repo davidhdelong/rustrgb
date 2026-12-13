@@ -39,7 +39,7 @@ For prerecorded input, use the `file` camera backend with a local path, the exac
 
 The worker reads a synthetic or V4L2 source, decodes to linear-light RGB, and samples the calibrated screen at a small number of precomputed camera coordinates per LED. It then applies color correction, time-based filtering and PWM encoding. The renderer uses the firmware's existing RGB1 framing. The ESP32 performs RGBW extraction, applies its brightness and limits current. Vision's default output transfer is linear, preserving that pipeline.
 
-The LED layout editor shows the selected LED's actual camera sample pixels and allows edits to physical ordering, edge extents, custom screen areas and disabled LEDs. Download the draft and merge its `led_layout` array into the configuration to use it on startup. The array order is the controller's physical strip order. Configure `sampling_depths`, `sampling_density` and `sampling_method` to adjust edge sampling.
+The LED layout editor shows the selected LED's actual camera sample pixels and allows edits to physical ordering, edge extents, custom screen areas and disabled LEDs. Download the draft and merge its `led_layout` array into the configuration to use it on startup. The array order is the controller's physical strip order. To check it, enter an active strip index and click **Identify LED**. Vision displays that LED in dim red for two seconds and temporarily turns the other LEDs off. The running layout and existing UDP output configuration determine which strip receives the command. **Stop identification** restores live output early. With UDP disabled, the result appears in the diagram only. Configure `sampling_depths`, `sampling_density` and `sampling_method` to adjust edge sampling.
 
 The mesh stores observations on a normalized TV grid as camera-pixel coordinates. Two affine triangles per grid cell interpolate between observed points. Missing, inverted and excessively compressed triangles cannot contribute samples. LED regions are counted and ordered around physical edges, and sampling weights represent equal areas in normalized screen coordinates. Optional black-bar detection uses its own sparse calibrated grid and rebuilds LED offsets only when an acquired crop changes.
 
@@ -89,7 +89,8 @@ To remove the executable and unit, first run `sudo systemctl disable --now rustr
 - `GET /readyz` returns 503 until the camera has produced a valid frame.
 - `GET /api/v1/mode` reports configured capture mode, store availability and the active profile.
 - `GET /api/v1/cameras` lists Linux capture devices, and `GET /api/v1/cameras/{index}/capabilities` reports formats, frame intervals, and controls for `/dev/video{index}`.
-- `GET /api/v1/status` returns current counters, preview revision, crop and per-LED output.
+- `GET /api/v1/status` returns current counters, preview revision, crop, per-LED output and the active identification index.
+- `POST /api/v1/layout/{index}/identify` starts a two-second identification pulse. `DELETE /api/v1/layout/identify` ends it early.
 - `GET /api/v1/events` serves the latest status as server-sent events.
 - `GET /api/v1/preview.bmp` returns the latest reduced preview, or 503 while capture is unavailable.
 

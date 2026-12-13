@@ -44,6 +44,12 @@
         <p>Points show the running layout. Download the draft for startup configuration.</p>
         <canvas id="camera-overlay" class="color-preview" width="640" height="480" aria-label="Camera pixels sampled by the selected LED"></canvas>
         <p id="coverage"></p>
+        <div class="controls">
+          <label>Active strip index <input id="identify-index" type="number" min="0" step="1" value="0"></label>
+          <button id="identify" disabled>Identify LED</button>
+          <button id="identify-stop" disabled>Stop identification</button>
+        </div>
+        <p id="identify-status" role="status"></p>
       </section>
     </div>
     <p id="status" role="status"></p>

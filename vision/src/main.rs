@@ -316,6 +316,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let state = AppState {
         snapshots: worker.snapshots(),
+        identification: worker.identification(),
         shutdown: Arc::clone(&shutdown),
         mode,
         startup_config,

@@ -29,13 +29,14 @@ use crate::{
     marker::{Session, Target},
     profile::{CaptureIdentity, MAX_PROFILE_BYTES, Profile, Store},
     regional::{GRID, Measurements, Sampler},
-    runtime::{AdaptiveSampling, CalibrationUpdate, ColorControl, Snapshots},
+    runtime::{AdaptiveSampling, CalibrationUpdate, ColorControl, LedIdentification, Snapshots},
     sampling::Zone,
 };
 
 #[derive(Clone)]
 pub struct AppState {
     pub snapshots: Snapshots,
+    pub identification: LedIdentification,
     pub shutdown: Arc<AtomicBool>,
     pub mode: Value,
     pub startup_config: Value,
@@ -225,6 +226,11 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .route("/api/v1/layout/{index}/pixels", get(sample_pixels))
+        .route("/api/v1/layout/{index}/identify", post(identify_led))
+        .route(
+            "/api/v1/layout/identify",
+            axum::routing::delete(cancel_identification),
+        )
         .route(
             "/diagnostics",
             get(|| async { Html(include_str!("../web/diagnostics.html")) }),
@@ -304,6 +310,22 @@ async fn response_headers(request: axum::extract::Request, next: Next) -> Respon
         ),
     );
     response
+}
+
+async fn identify_led(State(state): State<AppState>, Path(index): Path<usize>) -> StatusCode {
+    if !state.snapshots.read().live || state.calibration.command(Instant::now()).is_some() {
+        return StatusCode::CONFLICT;
+    }
+    if state.identification.start(index) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn cancel_identification(State(state): State<AppState>) -> StatusCode {
+    state.identification.cancel();
+    StatusCode::NO_CONTENT
 }
 
 async fn ready(State(state): State<AppState>) -> StatusCode {

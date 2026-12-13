@@ -1,4 +1,5 @@
 use std::{
+    net::UdpSocket,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,6 +12,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use rustrgb_vision::{
+    output::{HEADER_BYTES, Output},
     runtime::{Options, SyntheticSource, Worker},
     sampling::{Method, SamplingMap, perimeter},
     synthetic::{Camera, Effects},
@@ -31,6 +33,10 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
         let layout = perimeter([2, 2, 2, 2], 0, true).unwrap();
         let map = SamplingMap::new(&mesh, size, &layout, [0.02, 0.06], [4, 4]).unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let mock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mock.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let output = Output::connect(mock.local_addr().unwrap(), layout.len(), 137).unwrap();
         let mut worker = Worker::start(
             move || {
                 Ok(SyntheticSource::new(
@@ -41,19 +47,20 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
             },
             map,
             Method::Mean,
-            None,
+            Some(output),
             Options::default(),
             Arc::clone(&shutdown),
         )
         .unwrap();
         let app = router(AppState {
             snapshots: worker.snapshots(),
+            identification: worker.identification(),
             shutdown: Arc::clone(&shutdown),
             calibration: Default::default(),
             profiles: None,
             color: worker.color_control(),
             diagnostics: worker.diagnostics(),
-            startup_config: serde_json::json!({"version":1,"output_enabled":false}),
+            startup_config: serde_json::json!({"version":1,"output_enabled":true}),
             flicker: worker.flicker(),
             resources: Default::default(),
             color_profiles: Arc::new(Default::default()),
@@ -155,7 +162,7 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
         assert_eq!(config.status(), StatusCode::OK);
         let config: serde_json::Value =
             serde_json::from_slice(&to_bytes(config.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(config["output_enabled"], false);
+        assert_eq!(config["output_enabled"], true);
         for (json, expected) in [
             (r#"{"version":0}"#, StatusCode::OK),
             (r#"{"version":2}"#, StatusCode::UNPROCESSABLE_ENTITY),
@@ -204,14 +211,14 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
         let status = get("/api/v1/status").await.unwrap();
         let status: serde_json::Value =
             serde_json::from_slice(&to_bytes(status.into_body(), 65536).await.unwrap()).unwrap();
-        assert_eq!(status["sent"], 0);
+        assert!(status["sent"].as_u64().unwrap() > 0);
         let report = get("/api/v1/diagnostics").await.unwrap();
         assert_eq!(report.status(), StatusCode::OK);
         let report: serde_json::Value =
             serde_json::from_slice(&to_bytes(report.into_body(), 64_000).await.unwrap()).unwrap();
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["layout"]["zones"], 8);
-        assert_eq!(report["status"]["sent"], 0);
+        assert!(report["status"]["sent"].as_u64().unwrap() > 0);
         assert!(report["events"].is_array());
         assert!(report["status"]["captured"].as_u64().unwrap() >= 4);
         assert_eq!(get("/layout").await.unwrap().status(), StatusCode::OK);
@@ -269,6 +276,57 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
         assert!(snapshot.leds.iter().flatten().all(|color| *color == [0; 3]));
         drop(event);
         assert_eq!(get("/readyz").await.unwrap().status(), StatusCode::OK);
+        let identify = |index| {
+            app.clone().oneshot(
+                Request::post(format!("/api/v1/layout/{index}/identify"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(identify(3).await.unwrap().status(), StatusCode::CONFLICT);
+        let cancel_pattern = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/v1/calibration/pattern")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_pattern.status(), StatusCode::NO_CONTENT);
+        assert_eq!(identify(8).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(identify(3).await.unwrap().status(), StatusCode::NO_CONTENT);
+        let mut expected = [0; 24];
+        expected[9] = 48;
+        let receive = |expected: &[u8]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut packet = [0; 64];
+            while std::time::Instant::now() < deadline {
+                if let Ok(size) = mock.recv(&mut packet)
+                    && size == HEADER_BYTES + expected.len()
+                    && &packet[HEADER_BYTES..size] == expected
+                {
+                    assert_eq!(&packet[..4], b"RGB1");
+                    return;
+                }
+            }
+            panic!("mock controller did not receive the expected LED colors");
+        };
+        receive(&expected);
+        let cancel = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/v1/layout/identify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), StatusCode::NO_CONTENT);
+        receive(&[0; 24]);
+        assert_eq!(identify(3).await.unwrap().status(), StatusCode::NO_CONTENT);
+        receive(&expected);
+        receive(&[0; 24]);
         shutdown.store(true, Ordering::Relaxed);
         worker.stop().unwrap();
         assert_eq!(
