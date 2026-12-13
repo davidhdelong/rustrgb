@@ -32,6 +32,7 @@ button{cursor:pointer}
 .color-fields label{display:flex;justify-content:space-between;align-items:center;gap:.4rem}
 .color-fields input{max-width:7rem}
 .color-fields[hidden]{display:none}
+.color-fields label[hidden]{display:none}
 #zone{margin-top:1rem}
 #zone > label{display:inline-block;margin-right:1rem}
 .calibration-display{margin:0;background:#000;overflow:hidden}

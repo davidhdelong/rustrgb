@@ -14,7 +14,44 @@
       <section>
         <h2>Startup configuration</h2>
         <p id="recovery" role="status" hidden></p>
-        <dl id="settings"></dl>
+        <p id="camera-mode"></p>
+        <form id="edit-settings">
+          <fieldset id="startup-fields" disabled>
+            <legend>Capture and output</legend>
+            <div class="color-fields">
+              <label>Camera rate (FPS) <input id="camera-fps" type="number" min="1" max="120" required></label>
+              <label>Camera timeout (ms) <input id="camera-timeout" type="number" min="50" max="5000" required></label>
+              <label>Reconnect interval (ms) <input id="reconnect" type="number" min="25" max="60000" required></label>
+              <label><input id="output-enabled" type="checkbox"> Enable UDP output</label>
+              <label>Controller IP and port <input id="destination" maxlength="64" placeholder="192.168.1.50:19447"></label>
+              <label>Output rate (FPS) <input id="output-fps" type="number" min="1" max="120" required></label>
+              <label>On camera loss <select id="loss-mode">
+                <option value="release">Release to controller</option>
+                <option value="hold">Hold last frame</option>
+                <option value="fade">Fade to black</option>
+              </select></label>
+              <label id="loss-time-field">Hold or fade time (ms) <input id="loss-time" type="number" min="50" max="2000" value="250" required></label>
+              <label>On shutdown <select id="shutdown">
+                <option value="release">Release to controller</option>
+                <option value="controller_timeout">Wait for controller timeout</option>
+              </select></label>
+            </div>
+            <fieldset>
+              <legend>Web and diagnostics</legend>
+              <div class="color-fields">
+                <label>Listen IP <input id="web-bind" maxlength="45" required></label>
+                <label>Listen port <input id="web-port" type="number" min="0" max="65535" required></label>
+                <label>Log level <select id="log-level">
+                  <option value="info">Info</option>
+                  <option value="warn">Warning</option>
+                  <option value="error">Error</option>
+                </select></label>
+              </div>
+            </fieldset>
+            <button id="download-settings">Validate and download settings</button>
+          </fieldset>
+        </form>
+        <p id="edit-status" role="status"></p>
         <button id="backup" disabled>Download backup</button>
       </section>
       <section>

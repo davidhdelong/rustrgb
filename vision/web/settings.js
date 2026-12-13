@@ -19,30 +19,78 @@ $("validated").addEventListener("click", () => {
   if (normalized) download(normalized, "vision-config-validated.json");
 });
 
+function updateConditions() {
+  const releasing = $("loss-mode").value === "release";
+  $("loss-time-field").hidden = releasing;
+  $("loss-time").disabled = releasing;
+  $("destination").required = $("output-enabled").checked;
+}
+
+async function normalize(body) {
+  const response = await fetch("/api/v1/config/validate", {
+    method: "POST", headers: {"Content-Type":"application/json"}, body,
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Configuration is invalid.");
+  return result;
+}
+
+$("loss-mode").addEventListener("change", updateConditions);
+$("output-enabled").addEventListener("change", updateConditions);
+$("edit-settings").addEventListener("submit", async event => {
+  event.preventDefault();
+  const status = $("edit-status");
+  const button = $("download-settings");
+  const mode = $("loss-mode").value;
+  const draft = {
+    ...backup,
+    camera: {...backup.camera, fps:$("camera-fps").valueAsNumber},
+    camera_timeout_ms: $("camera-timeout").valueAsNumber,
+    reconnect_ms: $("reconnect").valueAsNumber,
+    output_enabled: $("output-enabled").checked,
+    destination: $("destination").value.trim() || null,
+    output_fps: $("output-fps").valueAsNumber,
+    on_camera_loss: mode === "release" ? {mode} : {mode, duration_ms:$("loss-time").valueAsNumber},
+    on_shutdown: $("shutdown").value,
+    web_bind: $("web-bind").value.trim(),
+    web_port: $("web-port").valueAsNumber,
+    log_level: $("log-level").value,
+  };
+  button.disabled = true;
+  status.textContent = "Validating settings…";
+  try {
+    const config = await normalize(JSON.stringify(draft));
+    download(config, "vision-config-edited.json");
+    status.textContent = "Settings downloaded. Apply the file with --apply-config, then restart Vision.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 fetch("/api/v1/config").then(response => {
   if (!response.ok) throw new Error("Could not load startup configuration.");
   return response.json();
 }).then(config => {
   backup = config;
-  const values = [
-    ["Camera", config.camera.backend],
-    ["Capture size", config.camera.size.join(" × ")],
-    ["Requested capture rate", `${config.camera.fps} FPS`],
-    ["Listen address", `${config.web_bind} · port ${config.web_port}`],
-    ["Controller", config.output_enabled ? config.destination : "UDP output disabled"],
-    ["Output rate", `${config.output_fps} FPS`],
-    ["On camera loss", config.on_camera_loss.mode],
-    ["Log level", config.log_level],
-  ];
-  $("settings").replaceChildren(...values.flatMap(([name, value]) => {
-    const key = document.createElement("dt");
-    const detail = document.createElement("dd");
-    key.textContent = name;
-    detail.textContent = value;
-    return [key, detail];
-  }));
+  $("camera-mode").textContent = `${config.camera.backend} · ${config.camera.size.join(" × ")}`;
+  $("camera-fps").value = config.camera.fps;
+  $("camera-timeout").value = config.camera_timeout_ms;
+  $("reconnect").value = config.reconnect_ms;
+  $("output-enabled").checked = config.output_enabled;
+  $("destination").value = config.destination ?? "";
+  $("output-fps").value = config.output_fps;
+  $("loss-mode").value = config.on_camera_loss.mode;
+  $("loss-time").value = config.on_camera_loss.duration_ms ?? 250;
+  $("shutdown").value = config.on_shutdown;
+  $("web-bind").value = config.web_bind;
+  $("web-port").value = config.web_port;
+  $("log-level").value = config.log_level;
+  updateConditions();
+  $("startup-fields").disabled = false;
   $("backup").disabled = false;
-}).catch(error => { $("status").textContent = error.message; });
+}).catch(error => { $("edit-status").textContent = error.message; });
 
 fetch("/api/v1/mode").then(response => {
   if (!response.ok) return null;
@@ -65,12 +113,8 @@ $("file").addEventListener("change", async () => {
   }
   $("status").textContent = "Checking configuration…";
   try {
-    const response = await fetch("/api/v1/config/validate", {
-      method: "POST", headers: {"Content-Type":"application/json"}, body: await file.text(),
-    });
-    const result = await response.json();
+    const result = await normalize(await file.text());
     if (id !== ticket) return;
-    if (!response.ok) throw new Error(result.error || "Configuration is invalid.");
     normalized = result;
     $("validated").disabled = false;
     $("status").textContent = "Configuration fields are valid. Run --check-config locally to check referenced calibration files.";

@@ -66,7 +66,7 @@ The dashboard reads the latest completed snapshot through server-sent events. Pr
 
 ## Back up and validate configuration
 
-Use **Settings** to download the startup configuration. The same page validates an imported JSON file and exports a normalized copy. Validate the copy locally to also check the selected calibration before replacing the startup file.
+Use **Settings** to edit the startup camera rate, controller destination, reconnect and shutdown behavior, log level, or listener address. The page validates and downloads the edited JSON. You can also download a backup of the startup configuration. The same page validates an imported JSON file and exports a normalized copy. Validate the copy locally to also check the selected calibration before replacing the startup file.
 
 ```sh
 vision/target/release/rustrgb-vision --check-config /path/to/config.json
