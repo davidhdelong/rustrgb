@@ -324,6 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         color: worker.color_control(),
         diagnostics: worker.diagnostics(),
         flicker: worker.flicker(),
+        camera_controls: Default::default(),
         resources: ResourcesMonitor::default(),
         color_profiles: Arc::new(color_profiles),
         profiles: store.map(|store| {

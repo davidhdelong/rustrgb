@@ -62,6 +62,7 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
             diagnostics: worker.diagnostics(),
             startup_config: serde_json::json!({"version":1,"output_enabled":true}),
             flicker: worker.flicker(),
+            camera_controls: Default::default(),
             resources: Default::default(),
             color_profiles: Arc::new(Default::default()),
             mode: serde_json::json!({
@@ -83,6 +84,16 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
                 .await
                 .unwrap();
             assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let lock_without_camera = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/camera/lock-color")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lock_without_camera.status(), StatusCode::CONFLICT);
             let no_hardware = app
                 .clone()
                 .oneshot(

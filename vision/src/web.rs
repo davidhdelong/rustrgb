@@ -45,6 +45,7 @@ pub struct AppState {
     pub color: ColorControl,
     pub diagnostics: Log,
     pub flicker: Meter,
+    pub camera_controls: Arc<tokio::sync::Mutex<()>>,
     pub resources: ResourcesMonitor,
     pub color_profiles: Arc<BTreeMap<String, Color>>,
 }
@@ -555,6 +556,7 @@ fn camera_routes() -> Router<AppState> {
             "/api/v1/cameras/{index}/capabilities",
             get(camera_capabilities),
         )
+        .route("/api/v1/camera/lock-color", post(lock_camera_color))
         .route(
             "/api/v1/camera/controls/{id}",
             post(write_camera_control).layer(DefaultBodyLimit::max(1024)),
@@ -599,10 +601,7 @@ async fn write_camera_control(
     Path(id): Path<u32>,
     Json(edit): Json<ControlEdit>,
 ) -> Response {
-    let device = (state.mode["capture"]["backend"] == "v4l2")
-        .then(|| state.mode["capture"]["device"].as_str())
-        .flatten();
-    let Some(device) = device else {
+    let Some(device) = configured_camera(&state) else {
         return pattern_error(
             StatusCode::CONFLICT,
             "select a V4L2 camera in Vision configuration",
@@ -614,9 +613,14 @@ async fn write_camera_control(
             "expected an integer control value",
         );
     };
-    let device = std::path::PathBuf::from(device);
-    match tokio::task::spawn_blocking(move || crate::capabilities::set_control(&device, id, value))
-        .await
+    let Ok(guard) = state.camera_controls.try_lock_owned() else {
+        return pattern_error(StatusCode::CONFLICT, "camera controls are busy");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        crate::capabilities::set_control(&device, id, value)
+    })
+    .await
     {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidInput => pattern_error(
@@ -626,6 +630,42 @@ async fn write_camera_control(
         _ => pattern_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "camera did not accept the control change",
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configured_camera(state: &AppState) -> Option<std::path::PathBuf> {
+    if state.mode["capture"]["backend"] != "v4l2" {
+        return None;
+    }
+    state.mode["capture"]["device"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+async fn lock_camera_color(State(state): State<AppState>) -> Response {
+    let Some(device) = configured_camera(&state) else {
+        return pattern_error(StatusCode::CONFLICT, "a live V4L2 camera is required");
+    };
+    if !state.snapshots.read().live {
+        return pattern_error(StatusCode::CONFLICT, "a live V4L2 camera is required");
+    }
+    let Ok(guard) = state.camera_controls.try_lock_owned() else {
+        return pattern_error(StatusCode::CONFLICT, "camera controls are busy");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        crate::capabilities::lock_color(&device)
+    })
+    .await
+    {
+        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Err(error)) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()),
+        Err(_) => pattern_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "camera control worker failed",
         ),
     }
 }

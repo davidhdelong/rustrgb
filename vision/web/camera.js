@@ -2,6 +2,8 @@ const $ = id => document.getElementById(id);
 let devices = [];
 let mode;
 let epoch = 0;
+let canLockColor = false;
+let lockingColor = false;
 const activePath = () => mode?.capture?.device;
 
 async function request(path, options) {
@@ -93,6 +95,8 @@ async function read() {
   const device = devices[Number($("devices").value)];
   if (!device) return;
   const ticket = ++epoch;
+  $("lock-color").disabled = true;
+  canLockColor = false;
   const index = device.device.match(/\/dev\/video(\d+)$/)?.[1];
   if (!index) return;
   $("state").textContent = "Reading camera…";
@@ -101,6 +105,8 @@ async function read() {
     const info = await response.json();
     if (ticket !== epoch) return;
     const selected = activePath() === device.device || device.stable_paths.includes(activePath());
+    canLockColor = selected && info.can_lock_color;
+    $("lock-color").disabled = !canLockColor || lockingColor;
     $("mode").textContent = info.mode;
     $("identity").textContent = [device.vendor_id && device.product_id && `USB ${device.vendor_id}:${device.product_id}`,
       device.serial, ...device.stable_paths].filter(Boolean).join(" · ");
@@ -116,6 +122,8 @@ async function read() {
 async function refresh() {
   ++epoch;
   $("read").disabled = true;
+  $("lock-color").disabled = true;
+  canLockColor = false;
   $("formats").replaceChildren();
   $("controls").replaceChildren();
   try {
@@ -134,7 +142,28 @@ async function refresh() {
   } catch (error) { $("state").textContent = error.message; }
 }
 
-$("devices").addEventListener("change", () => { ++epoch; $("controls").replaceChildren(); });
+$("devices").addEventListener("change", () => {
+  ++epoch;
+  canLockColor = false;
+  $("lock-color").disabled = true;
+  $("controls").replaceChildren();
+});
+$("lock-color").addEventListener("click", async () => {
+  lockingColor = true;
+  $("lock-color").disabled = true;
+  $("lock-color-state").textContent = "Waiting for exposure and white balance to settle…";
+  try {
+    const response = await request("/api/v1/camera/lock-color", {method:"POST"});
+    const result = await response.json();
+    $("lock-color-state").textContent = `Locked at ${result.exposure_us} µs and ${result.temperature_kelvin} K.`;
+  } catch (error) {
+    $("lock-color-state").textContent = error.message;
+  } finally {
+    lockingColor = false;
+    await read();
+    $("lock-color").disabled = !canLockColor;
+  }
+});
 $("refresh").addEventListener("click", refresh);
 $("read").addEventListener("click", read);
 refresh();

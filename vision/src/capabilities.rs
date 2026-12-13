@@ -3,6 +3,8 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use linux_video::{Device, types::*};
@@ -88,6 +90,7 @@ pub struct CameraCapabilities {
     pub description: String,
     pub formats: Vec<FormatInfo>,
     pub controls: Vec<ControlInfo>,
+    pub can_lock_color: bool,
 }
 
 #[derive(Serialize)]
@@ -259,6 +262,10 @@ pub fn capabilities(path: &Path) -> io::Result<CameraCapabilities> {
         mode,
         description,
         formats,
+        can_lock_color: automatic_exposure_mode(&dev).is_ok()
+            && [EXPOSURE, AUTO_BALANCE, TEMPERATURE]
+                .into_iter()
+                .all(|id| dev.control(id).is_ok()),
         controls,
     })
 }
@@ -327,7 +334,10 @@ fn on_step(value: i64, min: i64, max: i64, step: u64) -> bool {
 }
 
 pub fn set_control(path: &Path, id: u32, next: i64) -> io::Result<()> {
-    let dev = Device::open(path)?;
+    write_control(&Device::open(path)?, id, next)
+}
+
+fn write_control(dev: &Device, id: u32, next: i64) -> io::Result<()> {
     let control = dev.control(id)?;
     let query: &QueryExtCtrl = control.as_ref();
     let invalid = || {
@@ -362,9 +372,221 @@ pub fn set_control(path: &Path, id: u32, next: i64) -> io::Result<()> {
     dev.set_control(&value)
 }
 
+const EXPOSURE_MODE: u32 = CtrlId::ExposureAuto as u32;
+const EXPOSURE: u32 = CtrlId::ExposureAbsolute as u32;
+const AUTO_BALANCE: u32 = CtrlId::AutoWhiteBalance as u32;
+const TEMPERATURE: u32 = CtrlId::WhiteBalanceTemperature as u32;
+const MANUAL_EXPOSURE: i64 = ExposureAutoType::Manual as i64;
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct LockedColor {
+    pub exposure_us: i64,
+    pub temperature_kelvin: i64,
+}
+
+fn automatic_exposure_mode(dev: &Device) -> io::Result<i64> {
+    let control = dev.control(EXPOSURE_MODE)?;
+    let query: &QueryExtCtrl = control.as_ref();
+    let choices: Vec<_> = dev
+        .control_items(&control)
+        .into_iter()
+        .flatten()
+        .take(128)
+        .filter_map(Result::ok)
+        .map(|item| i64::from(item.index()))
+        .collect();
+    if writable(query) && choices.contains(&MANUAL_EXPOSURE) {
+        for mode in [ExposureAutoType::Auto, ExposureAutoType::AperturePriority] {
+            if choices.contains(&(mode as i64)) {
+                return Ok(mode as i64);
+            }
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "automatic and manual exposure are required",
+    ))
+}
+
+fn read_control(dev: &Device, id: u32) -> io::Result<i64> {
+    let control = dev.control(id)?;
+    let query: &QueryExtCtrl = control.as_ref();
+    let mut value = Value::from(query);
+    dev.get_control(&mut value)?;
+    value
+        .try_ref::<i32>()
+        .map(|&value| i64::from(value))
+        .or_else(|| value.try_ref::<bool>().map(|&value| i64::from(value)))
+        .or_else(|| value.try_ref::<u32>().map(|&value| i64::from(value)))
+        .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "expected a scalar camera control"))
+}
+
+pub fn lock_color(path: &Path) -> io::Result<LockedColor> {
+    let dev = Device::open(path)?;
+    lock_color_controls(
+        automatic_exposure_mode(&dev)?,
+        |id| read_control(&dev, id),
+        |id, value| write_control(&dev, id, value),
+        thread::sleep,
+    )
+}
+
+fn lock_color_controls(
+    automatic_exposure: i64,
+    read: impl Fn(u32) -> io::Result<i64>,
+    write: impl Fn(u32, i64) -> io::Result<()>,
+    pause: impl Fn(Duration),
+) -> io::Result<LockedColor> {
+    let initial_exposure_mode = read(EXPOSURE_MODE)?;
+    let initial_balance_mode = read(AUTO_BALANCE)?;
+    let initial_exposure = read(EXPOSURE)?;
+    let initial_temperature = read(TEMPERATURE)?;
+    let set = |id, value| {
+        write(id, value)?;
+        if read(id)? == value {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "camera did not retain the requested setting",
+            ))
+        }
+    };
+    let result = (|| {
+        set(EXPOSURE_MODE, automatic_exposure)?;
+        set(AUTO_BALANCE, 1)?;
+        pause(Duration::from_millis(1500));
+        let mut previous = (read(EXPOSURE)?, read(TEMPERATURE)?);
+        let mut stable = 0;
+        for _ in 0..10 {
+            pause(Duration::from_millis(250));
+            let measured = (read(EXPOSURE)?, read(TEMPERATURE)?);
+            if measured.0 > 0
+                && measured.1 > 0
+                && measured.0.abs_diff(previous.0) <= (measured.0 as u64 / 100).max(1)
+                && measured.1.abs_diff(previous.1) <= 100
+            {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            previous = measured;
+            if stable == 2 {
+                set(EXPOSURE_MODE, MANUAL_EXPOSURE)?;
+                set(AUTO_BALANCE, 0)?;
+                set(EXPOSURE, measured.0)?;
+                set(TEMPERATURE, measured.1)?;
+                if read(EXPOSURE)? != measured.0 {
+                    return Err(io::Error::other(
+                        "exposure changed when white balance was locked",
+                    ));
+                }
+                return Ok(LockedColor {
+                    exposure_us: measured.0.saturating_mul(100),
+                    temperature_kelvin: measured.1,
+                });
+            }
+        }
+        Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "camera readings did not settle",
+        ))
+    })();
+    if let Err(error) = result {
+        let exposure_restored = set(EXPOSURE_MODE, initial_exposure_mode).and_then(|()| {
+            if initial_exposure_mode == MANUAL_EXPOSURE {
+                set(EXPOSURE, initial_exposure)?;
+            }
+            Ok(())
+        });
+        let balance_restored = set(AUTO_BALANCE, initial_balance_mode).and_then(|()| {
+            if initial_balance_mode == 0 {
+                set(TEMPERATURE, initial_temperature)?;
+            }
+            Ok(())
+        });
+        if exposure_restored.is_err() || balance_restored.is_err() {
+            return Err(io::Error::other(format!(
+                "{error}. Camera settings could not be fully restored"
+            )));
+        }
+        return Err(error);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_lock_copies_automatic_values_into_manual_controls() {
+        let values = std::cell::RefCell::new([MANUAL_EXPOSURE, 0, 100, 4000]);
+        let slot = |id| {
+            [EXPOSURE_MODE, AUTO_BALANCE, EXPOSURE, TEMPERATURE]
+                .iter()
+                .position(|&control| control == id)
+                .unwrap()
+        };
+        let automatic = ExposureAutoType::AperturePriority as i64;
+        let result = lock_color_controls(
+            automatic,
+            |id| Ok(values.borrow()[slot(id)]),
+            |id, value| {
+                let mut values = values.borrow_mut();
+                values[slot(id)] = value;
+                match (id, value) {
+                    (EXPOSURE_MODE, MANUAL_EXPOSURE) => values[2] = 150,
+                    (EXPOSURE_MODE, _) => values[2] = 83,
+                    (AUTO_BALANCE, 0) => values[3] = 4000,
+                    (AUTO_BALANCE, _) => values[3] = 5300,
+                    _ => {}
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            LockedColor {
+                exposure_us: 8300,
+                temperature_kelvin: 5300
+            }
+        );
+        assert_eq!(*values.borrow(), [MANUAL_EXPOSURE, 0, 83, 5300]);
+    }
+
+    #[test]
+    fn failed_color_lock_restores_initial_manual_settings() {
+        let values = std::cell::RefCell::new([MANUAL_EXPOSURE, 0, 100, 4000]);
+        let slot = |id| {
+            [EXPOSURE_MODE, AUTO_BALANCE, EXPOSURE, TEMPERATURE]
+                .iter()
+                .position(|&control| control == id)
+                .unwrap()
+        };
+        let result = lock_color_controls(
+            ExposureAutoType::Auto as i64,
+            |id| Ok(values.borrow()[slot(id)]),
+            |id, value| {
+                if id == TEMPERATURE && value == 5300 {
+                    return Err(io::Error::other("failed to apply measured temperature"));
+                }
+                let mut values = values.borrow_mut();
+                values[slot(id)] = value;
+                if id == EXPOSURE_MODE && value != MANUAL_EXPOSURE {
+                    values[2] = 83;
+                }
+                if id == AUTO_BALANCE && value == 1 {
+                    values[3] = 5300;
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(*values.borrow(), [MANUAL_EXPOSURE, 0, 100, 4000]);
+    }
 
     #[test]
     fn exposure_presets_only_include_supported_steps() {
