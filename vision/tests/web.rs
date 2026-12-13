@@ -57,6 +57,8 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
             identification: worker.identification(),
             shutdown: Arc::clone(&shutdown),
             calibration: Default::default(),
+            display: Default::default(),
+            calibration_key: Some(Arc::from("local-test-key")),
             profiles: None,
             color: worker.color_control(),
             diagnostics: worker.diagnostics(),
@@ -172,6 +174,7 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
                 .clone()
                 .oneshot(
                     Request::post("/api/v1/calibration/pattern")
+                        .header(header::AUTHORIZATION, "Bearer local-test-key")
                         .header(header::HOST, "vision.home.arpa:8080")
                         .header(header::ORIGIN, origin)
                         .header(header::CONTENT_TYPE, "application/json")
@@ -312,6 +315,7 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
             .clone()
             .oneshot(
                 Request::delete("/api/v1/calibration/pattern")
+                    .header(header::AUTHORIZATION, "Bearer local-test-key")
                     .body(Body::empty())
                     .unwrap(),
             )

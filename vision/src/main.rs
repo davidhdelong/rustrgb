@@ -339,6 +339,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if color_profiles.len() > 16 {
         return Err("too many color profiles".into());
     }
+    let calibration_key = std::env::var("RUSTRGB_VISION_CALIBRATION_KEY")
+        .ok()
+        .filter(|key| {
+            (32..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .map(Arc::<str>::from);
     let state = AppState {
         snapshots: worker.snapshots(),
         identification: worker.identification(),
@@ -346,6 +352,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode,
         startup_config,
         calibration: marker_session,
+        display: Default::default(),
+        calibration_key,
         color: worker.color_control(),
         diagnostics: worker.diagnostics(),
         flicker: worker.flicker(),

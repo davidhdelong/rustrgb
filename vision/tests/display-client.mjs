@@ -1,0 +1,124 @@
+// Run with Node.js 22+ and a compiled Vision binary.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const binary = process.argv[2] ?? "vision/target/debug/rustrgb-vision";
+const directory = await mkdtemp(join(tmpdir(), "vision-display-"));
+const config = join(directory, "vision.json");
+const key = "simulation-admin-key-for-pairing-tests";
+await writeFile(config, JSON.stringify({
+  version:1, web_bind:"127.0.0.1", web_port:0,
+  camera:{backend:"synthetic",size:[320,240],fps:30},
+}));
+const service = spawn(binary, ["--config", config], {
+  env:{...process.env, RUSTRGB_VISION_CALIBRATION_KEY:key},
+  stdio:["ignore", "pipe", "inherit"],
+});
+const exited = new Promise(resolve => service.once("close", resolve));
+let display;
+try {
+  const base = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("Vision startup timed out")), 5000);
+    service.once("error", reject);
+    service.once("exit", code => reject(new Error(`Vision exited with ${code}`)));
+    let output = "";
+    service.stdout.on("data", bytes => {
+      output += bytes.toString();
+      const match = output.match(/RustRGB Vision (http:[^\s]+)\n/);
+      if (match) {
+        clearTimeout(timeout);
+        resolve(match[1]);
+      }
+    });
+  });
+  const endpoint = "/api/v1/calibration";
+  const admin = async (path, method, payload) => fetch(base + endpoint + path, {
+    method,
+    headers:{Authorization:`Bearer ${key}`,"Content-Type":"application/json"},
+    body:payload === undefined ? undefined : JSON.stringify(payload),
+  });
+  const unauthorized = await fetch(base + endpoint + "/display/pair", {method:"POST"});
+  assert.equal(unauthorized.status, 401);
+  assert.equal((await admin("/display/measurement", "POST", {settling_ms:180,frames:4})).status, 204);
+  const pair = await admin("/display/pair", "POST");
+  assert.equal(pair.status, 200);
+  const {code} = await pair.json();
+  const url = base.replace(/^http:/, "ws:") + endpoint + "/display/socket";
+
+  function connect(code) {
+    const connection = new WebSocket(url);
+    const queue = [];
+    connection.addEventListener("open", () => connection.send(JSON.stringify({type:"pair",code})));
+    connection.addEventListener("message", event => queue.push(JSON.parse(event.data)));
+    return {
+      connection,
+      async read(predicate) {
+        for (let retry = 0; retry < 250; retry++) {
+          const found = queue.findIndex(predicate);
+          if (found >= 0) return queue.splice(found, 1)[0];
+          await sleep(10);
+        }
+        throw new Error("Timed out waiting for display command");
+      },
+    };
+  }
+  display = connect(code);
+  await display.read(value => value.type === "paired");
+  const replay = connect(code);
+  try {
+    await replay.read(value => value.type === "invalid_code");
+  } finally {
+    replay.connection.close();
+  }
+
+  async function measure(target) {
+    const issued = await admin("/pattern", "POST", target);
+    assert.equal(issued.status, 200);
+    const command = await issued.json();
+    await display.read(value => value.command?.id === command.id);
+    const resultPath = `/pattern/${command.id}/result`;
+    display.connection.send(JSON.stringify({
+      type:"acknowledge", id:command.id + 1, dimensions:[1920,1080],
+    }));
+    await sleep(240);
+    assert.equal((await admin(resultPath, "GET")).status, 202);
+    display.connection.send(JSON.stringify({
+      type:"acknowledge", id:command.id, dimensions:[1920,1080],
+    }));
+    assert.equal((await admin(resultPath, "GET")).status, 202);
+    for (let retry = 0; retry < 100; retry++) {
+      await sleep(25);
+      const result = await admin(resultPath, "GET");
+      if (result.status === 202) continue;
+      assert.equal(result.status, 200, await result.clone().text());
+      return [command.id, await result.json()];
+    }
+    throw new Error("Measurement was never completed");
+  }
+
+  const [blackId] = await measure({kind:"black"});
+  const [markerId, result] = await measure({kind:"marker", x:.5, y:.5});
+  assert.notEqual(blackId, markerId);
+  assert.ok(result.observation.strength > 0);
+  const status = await admin("/display/status", "GET");
+  assert.deepEqual((await status.json()).dimensions, [1920,1080]);
+  for (const target of [{kind:"boundary"}, {kind:"checkerboard"}, {kind:"ramp"},
+    {kind:"gray_code", vertical:true, bit:7, inverse:false}]) {
+    await measure(target);
+  }
+  assert.equal((await admin("/pattern", "DELETE")).status, 204);
+  await display.read(value => value.type === "pattern" && value.command === null);
+  const video = await fetch(base + "/calibration/calibration.mp4");
+  assert.equal(video.headers.get("content-type"), "video/mp4");
+  assert.equal(Buffer.from(await video.arrayBuffer()).subarray(4, 8).toString(), "ftyp");
+  console.log("Paired display, rejected replay and stale acknowledgments, captured simulated markers and test patterns");
+} finally {
+  display?.connection.close();
+  service.kill("SIGTERM");
+  await exited;
+  await rm(directory, {recursive:true,force:true});
+}

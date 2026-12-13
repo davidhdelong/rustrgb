@@ -11,7 +11,10 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{
+        DefaultBodyLimit, Path, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response, Sse, sse::Event},
@@ -25,8 +28,9 @@ use crate::{
     color::{Color, Regional},
     config::{Config, MAX_CONFIG_BYTES},
     diagnostics::{Log, ResourcesMonitor},
+    display::{DisplaySession, secret_matches},
     flicker::Meter,
-    marker::{Session, Target},
+    marker::{MeasurementSettings, Session, Target},
     profile::{CaptureIdentity, MAX_PROFILE_BYTES, Profile, Store},
     regional::{GRID, Measurements, Sampler},
     runtime::{AdaptiveSampling, CalibrationUpdate, ColorControl, LedIdentification, Snapshots},
@@ -41,6 +45,8 @@ pub struct AppState {
     pub mode: Value,
     pub startup_config: Value,
     pub calibration: Session,
+    pub display: DisplaySession,
+    pub calibration_key: Option<Arc<str>>,
     pub profiles: Option<ProfileState>,
     pub color: ColorControl,
     pub diagnostics: Log,
@@ -134,6 +140,37 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .route(
+            "/calibration/display",
+            get(|| async { Html(include_str!("../web/display.html")) }),
+        )
+        .route(
+            "/display.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../web/display.js"),
+                )
+            }),
+        )
+        .route(
+            "/calibration/calibration.mp4",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "video/mp4"),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            "attachment; filename=vision-calibration.mp4",
+                        ),
+                    ],
+                    include_bytes!("../assets/calibration.mp4").as_slice(),
+                )
+            }),
+        )
+        .route("/api/v1/calibration/display/socket", get(display_socket))
+        .route("/api/v1/calibration/display/pair", post(pair_display))
+        .route("/api/v1/calibration/display/status", get(display_status))
+        .route(
             "/api/v1/calibration/validate",
             post(validate_profile).layer(DefaultBodyLimit::max(MAX_PROFILE_BYTES)),
         )
@@ -145,8 +182,12 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(1024)),
         )
         .route(
-            "/api/v1/calibration/pattern/{id}/ack",
-            post(ack_pattern).layer(DefaultBodyLimit::max(1024)),
+            "/api/v1/calibration/display/measurement",
+            post(configure_display).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/v1/calibration/pattern/{id}/validate",
+            post(validate_display_pattern).layer(DefaultBodyLimit::max(MAX_PROFILE_BYTES)),
         )
         .route(
             "/api/v1/calibration/pattern/{id}/result",
@@ -277,8 +318,133 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/mode", get(mode))
         .route("/api/v1/preview.bmp", get(preview))
         .route("/api/v1/events", get(events))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            authorize_calibration,
+        ))
         .layer(middleware::from_fn(response_headers))
         .with_state(state)
+}
+
+async fn authorize_calibration(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if path.starts_with("/api/v1/calibration/")
+        && (!request.method().is_safe() || path.ends_with("/display/status"))
+        && path != "/api/v1/calibration/validate"
+        && path != "/api/v1/calibration/regional/fit"
+    {
+        let authorized = state.calibration_key.as_deref().is_some_and(|key| {
+            request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .is_some_and(|value| secret_matches(key, value))
+        });
+        if !authorized {
+            return pattern_error(
+                StatusCode::UNAUTHORIZED,
+                "a calibration administrator key is required",
+            );
+        }
+    }
+    next.run(request).await
+}
+
+async fn pair_display(State(state): State<AppState>) -> Response {
+    match state.display.offer(Instant::now()) {
+        Ok(code) => {
+            state.calibration.cancel();
+            Json(serde_json::json!({"code": code, "expires_seconds": 120})).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn display_status(State(state): State<AppState>) -> Json<Value> {
+    Json(
+        serde_json::json!({"paired": state.display.paired(), "dimensions": state.display.dimensions()}),
+    )
+}
+
+async fn display_socket(State(state): State<AppState>, socket: WebSocketUpgrade) -> Response {
+    socket
+        .max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |socket| follow_display(state, socket))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum DisplayMessage {
+    Pair { code: String },
+    Acknowledge { id: u32, dimensions: [u32; 2] },
+}
+
+async fn follow_display(state: AppState, mut socket: WebSocket) {
+    let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_secs(5), socket.recv()).await
+    else {
+        return;
+    };
+    let Ok(DisplayMessage::Pair { code }) = serde_json::from_str(&text) else {
+        return;
+    };
+    let Some(generation) = state.display.claim(&code, Instant::now()) else {
+        let _ = socket
+            .send(Message::Text(r#"{"type":"invalid_code"}"#.into()))
+            .await;
+        return;
+    };
+    let result = socket
+        .send(Message::Text(r#"{"type":"paired"}"#.into()))
+        .await;
+    if result.is_ok() {
+        let mut interval = tokio::time::interval(Duration::from_millis(60));
+        let mut displayed = None;
+        let mut initialized = false;
+        while !state.shutdown.load(Ordering::Relaxed) && state.display.current(generation) {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let command = state.calibration.command(Instant::now());
+                    let id = command.map(|command| command.id);
+                    if initialized && id == displayed {
+                        continue;
+                    }
+                    let data = serde_json::json!({"type":"pattern", "command": command});
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Text(data.to_string().into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                    initialized = true;
+                    displayed = id;
+                }
+                message = socket.recv() => {
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(DisplayMessage::Acknowledge { id, dimensions }) =
+                                serde_json::from_str(&text)
+                                && displayed == Some(id)
+                            {
+                                state.display.acknowledge(generation, dimensions, || {
+                                    state.calibration.acknowledge(id, Instant::now());
+                                });
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    state.display.disconnect(generation);
 }
 
 async fn response_headers(request: axum::extract::Request, next: Next) -> Response {
@@ -294,7 +460,8 @@ async fn response_headers(request: axum::extract::Request, next: Next) -> Respon
             })
         })
     });
-    if !valid_host || (!request.method().is_safe() && !valid_origin) {
+    let websocket = request.uri().path() == "/api/v1/calibration/display/socket";
+    if !valid_host || ((!request.method().is_safe() || websocket) && !valid_origin) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(request).await;
@@ -419,15 +586,42 @@ async fn cancel_pattern(State(state): State<AppState>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn ack_pattern(
+async fn configure_display(
+    State(state): State<AppState>,
+    Json(settings): Json<MeasurementSettings>,
+) -> Response {
+    if state.calibration.configure(settings) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        pattern_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "choose 100–3000 ms settling and 1–12 frames",
+        )
+    }
+}
+
+async fn validate_display_pattern(
     State(state): State<AppState>,
     Path(id): Path<u32>,
-    Json(()): Json<()>,
-) -> StatusCode {
-    if state.calibration.acknowledge(id, Instant::now()) {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::CONFLICT
+    Json(profile): Json<Profile>,
+) -> Response {
+    if serde_json::to_value(&profile.capture).ok().as_ref() != state.mode.get("capture") {
+        return pattern_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "profile does not match the running camera mode",
+        );
+    }
+    let session = state.calibration;
+    match tokio::task::spawn_blocking(move || {
+        let mesh = profile.mesh()?;
+        session.validate_pattern(id, Instant::now(), &mesh)
+    })
+    .await
+    {
+        Ok(Ok(Some(result))) => Json(result).into_response(),
+        Ok(Ok(None)) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(error)) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

@@ -7,28 +7,64 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    calibration::Point,
+    calibration::{Mesh, Point},
     color::luminance,
     decode::Transfer,
     regional::Sampler,
-    synthetic::{Pattern, Rgb},
+    synthetic::{Pattern, Rgb, pattern_color},
 };
 
 const LEASE: Duration = Duration::from_secs(15);
-const SETTLE: Duration = Duration::from_millis(400);
+const DEFAULT_SETTLING_MS: u64 = 400;
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasurementSettings {
+    pub settling_ms: u64,
+    pub frames: u8,
+}
+
+impl Default for MeasurementSettings {
+    fn default() -> Self {
+        Self {
+            settling_ms: DEFAULT_SETTLING_MS,
+            frames: 1,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     Black,
-    Marker { x: f32, y: f32 },
-    Patch { rgb: [u8; 3] },
+    Checkerboard,
+    Boundary,
+    Ramp,
+    GrayCode {
+        vertical: bool,
+        bit: u8,
+        inverse: bool,
+    },
+    Marker {
+        x: f32,
+        y: f32,
+    },
+    Patch {
+        rgb: [u8; 3],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Command {
     pub id: u32,
     pub target: Target,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PatternValidation {
+    pub samples: usize,
+    pub spatial_correlation: f64,
+    pub matched: bool,
+    pub edges: Option<[Option<f64>; 4]>,
 }
 
 #[derive(Clone)]
@@ -45,11 +81,16 @@ struct Request {
     frame: Option<Arc<Frame>>,
     regional: Option<Arc<Sampler>>,
     samples: Option<Result<Vec<Option<Rgb>>, &'static str>>,
+    settings: MeasurementSettings,
+    captured: u8,
+    light_sum: Vec<u16>,
+    regional_sum: Vec<Option<Rgb>>,
 }
 
 #[derive(Default)]
 struct State {
     serial: u32,
+    settings: MeasurementSettings,
     active: Option<Request>,
     baseline: Option<Arc<Frame>>,
 }
@@ -65,6 +106,14 @@ pub struct Observation {
 }
 
 impl Session {
+    pub fn configure(&self, settings: MeasurementSettings) -> bool {
+        if !(100..=3000).contains(&settings.settling_ms) || !(1..=12).contains(&settings.frames) {
+            return false;
+        }
+        self.0.lock().unwrap().settings = settings;
+        true
+    }
+
     pub fn issue(&self, target: Target, now: Instant) -> Result<Command, &'static str> {
         self.request(target, None, now)
     }
@@ -86,6 +135,9 @@ impl Session {
     ) -> Result<Command, &'static str> {
         if matches!(target, Target::Patch { .. }) != regional.is_some() {
             return Err("regional patch requires a sampling map");
+        }
+        if matches!(target, Target::GrayCode { bit: 8.., .. }) {
+            return Err("Gray-code bit must be between zero and seven");
         }
         let mut state = self.0.lock().unwrap();
         if let Target::Marker { x, y } = target {
@@ -112,6 +164,10 @@ impl Session {
             frame: None,
             regional,
             samples: None,
+            settings: state.settings,
+            captured: 0,
+            light_sum: Vec::new(),
+            regional_sum: Vec::new(),
         });
         Ok(command)
     }
@@ -135,7 +191,9 @@ impl Session {
         else {
             return false;
         };
-        request.ready_at.get_or_insert(now + SETTLE);
+        request
+            .ready_at
+            .get_or_insert(now + Duration::from_millis(request.settings.settling_ms));
         true
     }
 
@@ -144,13 +202,96 @@ impl Session {
     }
 
     pub(crate) fn pattern(&self, now: Instant) -> Option<Pattern> {
-        self.command(now).map(|command| match command.target {
-            Target::Black => Pattern::Solid([0.; 3]),
-            Target::Marker { x, y } => Pattern::Marker(Point { x, y }),
-            Target::Patch { rgb } => {
-                Pattern::Solid(rgb.map(|v| Transfer::Srgb.linearize(f32::from(v) / 255.0)))
+        self.command(now)
+            .map(|command| render_target(command.target))
+    }
+
+    pub fn validate_pattern(
+        &self,
+        id: u32,
+        now: Instant,
+        mesh: &Mesh,
+    ) -> Result<Option<PatternValidation>, &'static str> {
+        let (target, frame) = {
+            let state = self.0.lock().unwrap();
+            let request = state
+                .active
+                .as_ref()
+                .filter(|request| request.command.id == id && now < request.expires)
+                .ok_or("pattern request expired or was replaced")?;
+            (request.command.target, request.frame.clone())
+        };
+        let Some(frame) = frame else { return Ok(None) };
+        if frame.size != mesh.image_size() {
+            return Err("pattern validation geometry does not match the camera frame");
+        }
+        if !matches!(
+            target,
+            Target::Boundary | Target::Ramp | Target::Checkerboard | Target::GrayCode { .. }
+        ) {
+            return Err("pattern has no spatial validation grid");
+        }
+        let pattern = render_target(target);
+        let observe = |point| {
+            let pixel = mesh.map(point)?;
+            let offset =
+                pixel.y.round() as usize * frame.size[0] as usize + pixel.x.round() as usize;
+            let brightness = f64::from(*frame.light.get(offset)?);
+            Some((
+                f64::from(luminance(pattern_color(pattern, point))),
+                brightness,
+            ))
+        };
+        let mut pairs = Vec::new();
+        let mut edges = None;
+        if matches!(target, Target::Boundary) {
+            edges = Some(std::array::from_fn(|side| {
+                let mut side_pairs = Vec::new();
+                for step in 1..40 {
+                    let along = step as f32 / 40.0;
+                    for inset in [0.012, 0.024, 0.044, 0.065] {
+                        let point = match side {
+                            0 => Point { x: along, y: inset },
+                            1 => Point {
+                                x: 1.0 - inset,
+                                y: along,
+                            },
+                            2 => Point {
+                                x: along,
+                                y: 1.0 - inset,
+                            },
+                            _ => Point { x: inset, y: along },
+                        };
+                        side_pairs.extend(observe(point));
+                    }
+                }
+                pairs.extend(&side_pairs);
+                spatial_correlation(&side_pairs)
+            }));
+        } else {
+            for y in 0..37 {
+                for x in 0..67 {
+                    // Offsets deliberately avoid regular divisors in the projected patterns.
+                    pairs.extend(observe(Point {
+                        x: (x as f32 + 0.37) / 67.0,
+                        y: (y as f32 + 0.61) / 37.0,
+                    }));
+                }
             }
-        })
+        }
+        let spatial_correlation = spatial_correlation(&pairs).unwrap_or(0.0);
+        let matched = spatial_correlation >= 0.62
+            && edges.is_none_or(|edges| {
+                edges
+                    .into_iter()
+                    .all(|edge| edge.is_some_and(|r| r >= 0.50))
+            });
+        Ok(Some(PatternValidation {
+            samples: pairs.len(),
+            spatial_correlation,
+            matched,
+            edges,
+        }))
     }
 
     pub(crate) fn offer(&self, at: Instant, size: [u32; 2], rgb: &[Rgb]) {
@@ -177,27 +318,63 @@ impl Session {
                 .as_mut()
                 .filter(|request| request.command.id == id && eligible(request))
             {
-                request.samples = Some(samples);
+                match samples {
+                    Err(error) => request.samples = Some(Err(error)),
+                    Ok(samples) => {
+                        if request.captured == 0 {
+                            request.regional_sum = samples;
+                        } else {
+                            for (sum, sample) in request.regional_sum.iter_mut().zip(samples) {
+                                *sum = sum.zip(sample).map(|(sum, sample)| {
+                                    std::array::from_fn(|channel| sum[channel] + sample[channel])
+                                });
+                            }
+                        }
+                        request.captured += 1;
+                        if request.captured == request.settings.frames {
+                            let mut sums = std::mem::take(&mut request.regional_sum);
+                            for rgb in sums.iter_mut().flatten() {
+                                *rgb = rgb.map(|channel| channel / f32::from(request.captured));
+                            }
+                            request.samples = Some(Ok(sums));
+                        }
+                    }
+                }
             }
             return;
         }
-        let frame = Arc::new(Frame {
-            size,
-            at,
-            light: rgb
-                .iter()
-                .map(|&rgb| (255. * luminance(rgb).clamp(0., 1.)).round() as u8)
-                .collect(),
-        });
+        let light = rgb
+            .iter()
+            .map(|&rgb| (255. * luminance(rgb).clamp(0., 1.)).round() as u8);
         let mut state = self.0.lock().unwrap();
         if let Some(request) = state
             .active
             .as_mut()
             .filter(|request| request.command.id == id && eligible(request))
         {
-            request.frame = Some(Arc::clone(&frame));
-            if matches!(request.command.target, Target::Black) {
-                state.baseline = Some(frame);
+            if request.captured == 0 || request.light_sum.len() != rgb.len() {
+                request.light_sum.resize(rgb.len(), 0);
+                request.light_sum.fill(0);
+                request.captured = 0;
+            }
+            for (sum, value) in request.light_sum.iter_mut().zip(light) {
+                *sum += u16::from(value);
+            }
+            request.captured += 1;
+            if request.captured == request.settings.frames {
+                let count = u16::from(request.captured);
+                let frame = Arc::new(Frame {
+                    size,
+                    at,
+                    light: std::mem::take(&mut request.light_sum)
+                        .into_iter()
+                        .map(|sum| ((sum + count / 2) / count) as u8)
+                        .collect(),
+                });
+                request.frame = Some(Arc::clone(&frame));
+                if matches!(request.command.target, Target::Black) {
+                    state.baseline = Some(frame);
+                }
             }
         }
     }
@@ -224,7 +401,11 @@ impl Session {
         };
         let Some(frame) = frame else { return Ok(None) };
         match target {
-            Target::Black => Ok(Some(None)),
+            Target::Black
+            | Target::Checkerboard
+            | Target::Boundary
+            | Target::Ramp
+            | Target::GrayCode { .. } => Ok(Some(None)),
             Target::Patch { .. } => Err("use the regional result for color patches"),
             Target::Marker { .. } => {
                 let base = baseline.ok_or("baseline was cleared")?;
@@ -247,6 +428,53 @@ impl Session {
             .ok_or("patch request expired or was replaced")?;
         request.samples.clone().transpose()
     }
+}
+
+fn render_target(target: Target) -> Pattern {
+    match target {
+        Target::Black => Pattern::Solid([0.; 3]),
+        Target::Checkerboard => Pattern::Checkerboard,
+        Target::Boundary => Pattern::Boundary,
+        Target::Ramp => Pattern::Ramp,
+        Target::GrayCode {
+            vertical,
+            bit,
+            inverse,
+        } => Pattern::GrayCode {
+            vertical,
+            bit,
+            inverse,
+        },
+        Target::Marker { x, y } => Pattern::Marker(Point { x, y }),
+        Target::Patch { rgb } => {
+            Pattern::Solid(rgb.map(|v| Transfer::Srgb.linearize(f32::from(v) / 255.0)))
+        }
+    }
+}
+
+fn spatial_correlation(pairs: &[(f64, f64)]) -> Option<f64> {
+    if pairs.len() < 24 {
+        return None;
+    }
+    let count = pairs.len() as f64;
+    let (mut expected, mut actual, mut expected_sq, mut actual_sq, mut joint) =
+        (0., 0., 0., 0., 0.);
+    for &(a, b) in pairs {
+        expected += a;
+        actual += b;
+        expected_sq += a * a;
+        actual_sq += b * b;
+        joint += a * b;
+    }
+    let expected_variance = expected_sq - expected * expected / count;
+    let actual_variance = actual_sq - actual * actual / count;
+    if expected_variance <= 0.0001 || actual_variance / count < 9.0 {
+        return None;
+    }
+    Some(
+        ((joint - expected * actual / count) / (expected_variance * actual_variance).sqrt())
+            .clamp(-1.0, 1.0),
+    )
 }
 
 fn locate(base: &Frame, frame: &Frame) -> Result<Observation, &'static str> {
@@ -319,6 +547,67 @@ fn locate(base: &Frame, frame: &Frame) -> Result<Observation, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    const SETTLE: Duration = Duration::from_millis(DEFAULT_SETTLING_MS);
+
+    #[test]
+    fn camera_validation_distinguishes_checkerboard_from_an_inverted_pattern() {
+        let size = [240, 144];
+        let observations = [
+            Some(Point { x: 0., y: 0. }),
+            Some(Point { x: 239., y: 0. }),
+            Some(Point { x: 0., y: 143. }),
+            Some(Point { x: 239., y: 143. }),
+        ];
+        let mesh = Mesh::new(2, 2, size, &observations, 1.0).unwrap();
+        let frame = |inverted| {
+            (0..size[1])
+                .flat_map(|y| {
+                    (0..size[0]).map(move |x| {
+                        let point = Point {
+                            x: x as f32 / 239.0,
+                            y: y as f32 / 143.0,
+                        };
+                        pattern_color(Pattern::Checkerboard, point)
+                            .map(|value| if inverted { 1.0 - value } else { value })
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let session = Session::default();
+        let now = Instant::now();
+        for (index, inverted) in [false, true].into_iter().enumerate() {
+            let now = now + Duration::from_secs(index as u64);
+            let id = session.issue(Target::Checkerboard, now).unwrap().id;
+            assert!(session.acknowledge(id, now));
+            session.offer(now + SETTLE, size, &frame(inverted));
+            let result = session
+                .validate_pattern(id, now + SETTLE, &mesh)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.matched, !inverted);
+        }
+    }
+
+    #[test]
+    fn measurement_averages_only_frames_after_acknowledgment_and_settling() {
+        let session = Session::default();
+        assert!(session.configure(MeasurementSettings {
+            settling_ms: 900,
+            frames: 3
+        }));
+        let now = Instant::now();
+        let command = session.issue(Target::Black, now).unwrap();
+        let size = [2, 2];
+        assert!(session.acknowledge(command.id, now));
+        session.offer(now + Duration::from_millis(899), size, &[[1.; 3]; 4]);
+        for (offset, level) in [(900, 0.0), (910, 0.25), (920, 0.5)] {
+            let time = now + Duration::from_millis(offset);
+            assert!(session.result(command.id, time).unwrap().is_none());
+            session.offer(time, size, &[[level; 3]; 4]);
+        }
+        let state = session.0.lock().unwrap();
+        assert_eq!(state.baseline.as_ref().unwrap().light, [64; 4]);
+    }
     use super::*;
 
     #[test]

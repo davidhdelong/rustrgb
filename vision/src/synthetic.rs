@@ -12,6 +12,13 @@ pub type Rgb = [f32; 3];
 pub enum Pattern {
     Bars,
     Checkerboard,
+    Boundary,
+    Ramp,
+    GrayCode {
+        vertical: bool,
+        bit: u8,
+        inverse: bool,
+    },
     Solid(Rgb),
     Marker(Point),
 }
@@ -215,12 +222,35 @@ impl Camera {
     }
 }
 
-fn pattern_color(pattern: Pattern, p: Point) -> Rgb {
+pub(crate) fn pattern_color(pattern: Pattern, p: Point) -> Rgb {
     match pattern {
         Pattern::Solid(color) => color,
         Pattern::Checkerboard => {
             let light = ((p.x * 12.0) as usize + (p.y * 8.0) as usize).is_multiple_of(2);
             [if light { 0.9 } else { 0.01 }; 3]
+        }
+        Pattern::Boundary => {
+            let margin = p.x.min(1.0 - p.x).min(p.y.min(1.0 - p.y));
+            [if (0.008..0.016).contains(&margin) || (0.04..0.048).contains(&margin) {
+                1.0
+            } else {
+                0.0
+            }; 3]
+        }
+        Pattern::Ramp => {
+            let level = ((p.x * 16.0) as u32).min(15);
+            [crate::decode::Transfer::Srgb.linearize(level as f32 / 15.0); 3]
+        }
+        Pattern::GrayCode {
+            vertical,
+            bit,
+            inverse,
+        } => {
+            let coordinate = if vertical { p.x } else { p.y };
+            let index = ((coordinate * 256.0) as u32).min(255);
+            let gray = index ^ (index >> 1);
+            let lit = (gray & 1u32.checked_shl(u32::from(bit)).unwrap_or(0)) != 0;
+            [if lit ^ inverse { 1.0 } else { 0.0 }; 3]
         }
         Pattern::Marker(target) => {
             if (p.x - target.x).hypot(p.y - target.y) < 0.028 {

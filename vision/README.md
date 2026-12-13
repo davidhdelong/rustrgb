@@ -16,9 +16,9 @@ cargo fmt --manifest-path vision/Cargo.toml --check
 vision/target/release/rustrgb-vision --config vision/config/simulation.json
 ```
 
-Open `http://SERVER_LAN_IP:8080/`. By request, Vision listens on all IPv4 interfaces with no sign-in. Use it on the trusted LAN. Browser mutations check the request origin when present. Set `web_bind` to a particular local address if you need to choose an interface, or to `127.0.0.1` for development on one computer. Vision requires no external cloud service.
+Open `http://SERVER_LAN_IP:8080/`. By request, Vision listens on all IPv4 interfaces. The dashboard is open and calibration commands require an administrator key. Use it on the trusted LAN. Browser mutations check the request origin when present. Set `web_bind` to a particular local address if you need to choose an interface, or to `127.0.0.1` for development on one computer. Vision requires no external cloud service.
 
-The simulation config leaves UDP output disabled. The dashboard shows camera and LED previews and frame counters. The Camera page lists V4L2 devices, USB identity and stable paths where available, supported capture modes, and controls. To change capture mode, read the selected camera's capabilities, enter the format, dimensions and an advertised whole-number frame rate, then click **Validate and download configuration**. Start Vision with the downloaded config to use it. A device, format or resolution change clears the explicit calibration reference and disables UDP in the downloaded configuration so you can check coverage and calibrate first. Scalar controls for the configured device can be adjusted from the Camera page. The calibration editor can validate, save and activate geometry when `profile_directory` is set. In the TV browser, open `/patterns`, turn on **Follow calibration**, and enter fullscreen. In the editor, use **Find grid points automatically**, review the result and correct missed points by freezing a new camera frame and placing points manually. You can also download patterns as PNGs and place points manually when the TV cannot open the webpage.
+The simulation config leaves UDP output disabled. The dashboard shows camera and LED previews and frame counters. The Camera page lists V4L2 devices, USB identity and stable paths where available, supported capture modes, and controls. To change capture mode, read the selected camera's capabilities, enter the format, dimensions and an advertised whole-number frame rate, then click **Validate and download configuration**. Start Vision with the downloaded config to use it. A device, format or resolution change clears the explicit calibration reference and disables UDP in the downloaded configuration so you can check coverage and calibrate first. Scalar controls for the configured device can be adjusted from the Camera page. The calibration editor can validate, save and activate geometry when `profile_directory` is set. On the TV, open `/calibration/display`. In the calibration editor, enter the administrator key, generate a pairing code and enter it on the TV. Then start **Find grid points automatically**. Review the result and correct missed points by freezing a new camera frame and placing points manually.
 
 After geometry validation, the Calibration page can also measure black, color and grayscale patches on a 7 × 5 grid. Apply the result during the current run or export the `color.regional` settings block for startup configuration. The Color page compares pre-correction samples with LED output and can temporarily disable or restore the regional correction. Browser changes apply to the current run. Download settings and copy them into the configuration to keep them across restarts. Keep the camera exposure and white balance fixed for the measurement. On cameras that support the standard V4L2 controls, display a steady neutral-gray picture and click **Measure and lock camera settings** on the Camera page. Vision waits for the exposure and temperature readings to settle, switches to manual, reapplies the measured values and verifies the readback. If either setting fails, Vision attempts to restore the previous modes and manual values. Camera controls apply to the current device session.
 
@@ -35,6 +35,21 @@ For prerecorded input, use the `file` camera backend with a local path, the exac
 }
 ```
 
+## Pair a calibration display
+
+Set `RUSTRGB_VISION_CALIBRATION_KEY` in Vision's process environment to a randomly generated 32–128 character key. For a local development run, generate one with `openssl rand -hex 24` and set the environment variable before launching Vision. Enter the same key in the calibration editor. Keep this key within the controlling browser and server. The display uses only the single-use code, which expires after two minutes. The general LAN dashboard remains open.
+
+The display renders at the browser's fullscreen viewport size times its device pixel ratio. The WebSocket sends a new sequence identifier per pattern. The display acknowledges after two animation frames, then Vision waits for the configured settling time and averages the requested number of fresh camera frames. Pause takes effect between points. Resuming remeasures the black baseline, and restart begins a new scan. The display reports rendered dimensions, and the editor flags a mismatch from the target 16:9 aspect ratio and missing camera edge observations. With a validated geometry profile, **Show pattern** compares diagnostic patterns against the averaged camera image. A weak boundary edge can indicate clipping, overscan, obstruction or inaccurate geometry.
+
+For manual calibration on a device without a compatible browser, download **Calibration video** from the calibration or manual pattern page. The 1080p H.264 MP4 contains 49 numbered patterns at three seconds each. Use the printed IDs to find the boundary, marker, Gray-code, gray and color references. The video is intended for visual checks and manual measurements. Rebuild it with `python3 vision/examples/make_calibration_video.py` using Pillow and FFmpeg.
+
+Run the simulated display against a local build with Node.js 22 or later.
+
+```sh
+cargo build --locked --manifest-path vision/Cargo.toml
+node vision/tests/display-client.mjs
+```
+
 ## How frames move through Vision
 
 The worker reads a synthetic or V4L2 source, decodes to linear-light RGB, and samples the calibrated screen at a small number of precomputed camera coordinates per LED. It then applies color correction, time-based filtering and PWM encoding. The renderer uses the firmware's existing RGB1 framing. The ESP32 performs RGBW extraction, applies its brightness and limits current. Vision's default output transfer is linear, preserving that pipeline.
@@ -45,7 +60,7 @@ The mesh stores observations on a normalized TV grid as camera-pixel coordinates
 
 Set `on_camera_loss.mode` to `release`, `hold` or `fade`. Hold and fade also take `duration_ms` between 50 and 2000. Vision marks capture offline and clears its live preview immediately. For hold or fade, it sends the cached output briefly before returning control to the ESP32 and reopening the camera. Set `on_shutdown` to `release` to send a stop packet, or to `controller_timeout` to let the ESP32's normal timeout take effect.
 
-The dashboard reads the latest completed snapshot through server-sent events. Preview generation is rate-limited and UI clients do not own camera or UDP buffers. Calibration uses a display acknowledgment, a timed settling period and a fresh full-resolution frame. The marker detector compares that frame against a black baseline. Optical calibration estimates screen and camera response and requires hardware validation. It does not replace colorimeter measurements or recover video metadata from the light emitted by the TV.
+The dashboard reads the latest completed snapshot through server-sent events. Preview generation is rate-limited and UI clients do not own camera or UDP buffers. Calibration uses a display acknowledgment, a timed settling period and one or more full-resolution frames. The marker detector compares the averaged image against a black baseline. Optical calibration estimates screen and camera response and requires hardware validation. It does not replace colorimeter measurements or recover video metadata from the light emitted by the TV.
 
 ## Back up and validate configuration
 

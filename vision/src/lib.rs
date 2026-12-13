@@ -9,6 +9,7 @@ pub mod color;
 pub mod config;
 pub mod decode;
 pub mod diagnostics;
+pub mod display;
 pub mod fallback;
 pub mod flicker;
 pub mod marker;

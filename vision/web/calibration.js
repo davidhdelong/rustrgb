@@ -55,7 +55,10 @@ function render() {
 }
 
 async function request(path, options) {
-  const response = await fetch(path, options);
+  const key = $("calibration-key").value.trim();
+  const headers = new Headers(options?.headers);
+  if (key && path.startsWith("/api/v1/calibration/")) headers.set("Authorization", `Bearer ${key}`);
+  const response = await fetch(path, {...options, headers});
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     throw new Error(data.error || `Request failed (${response.status})`);
@@ -217,47 +220,157 @@ request("/api/v1/mode").then(res => res.json()).then(mode => {
   }
 }).catch(error => say(error.message));
 
+let pairWatch;
+$("pair-display").addEventListener("click", async () => {
+  clearInterval(pairWatch);
+  try {
+    const response = await request("/api/v1/calibration/display/pair", {method:"POST"});
+    const {code, expires_seconds} = await response.json();
+    const expires = Date.now() + expires_seconds * 1000;
+    $("pair-status").textContent = `Enter ${code} on the television within ${expires_seconds} seconds.`;
+    pairWatch = setInterval(async () => {
+      if (Date.now() >= expires) {
+        clearInterval(pairWatch);
+        $("pair-status").textContent = "Pairing code expired.";
+        return;
+      }
+      try {
+        const check = await request("/api/v1/calibration/display/status");
+        if ((await check.json()).paired) {
+          clearInterval(pairWatch);
+          $("pair-status").textContent = "Display paired.";
+        }
+      } catch (error) {
+        clearInterval(pairWatch);
+        $("pair-status").textContent = error.message;
+      }
+    }, 500);
+  } catch (error) {
+    $("pair-status").textContent = error.message;
+  }
+});
+
 const patternPath = "/api/v1/calibration/pattern";
 let scanning = false;
 let canceled = false;
+let paused = false;
+let restart = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function observe(target) {
+async function configureMeasurement() {
+  const settling = $("settling-ms");
+  const frames = $("measurement-frames");
+  if (!settling.reportValidity() || !frames.reportValidity()) throw new Error("Check measurement settings.");
+  const response = await request("/api/v1/calibration/display/status");
+  if (!(await response.json()).paired) throw new Error("Pair the television display first.");
+  await request("/api/v1/calibration/display/measurement", {
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({settling_ms:settling.valueAsNumber, frames:frames.valueAsNumber}),
+  });
+}
+
+async function reportDisplayGeometry() {
+  const response = await request("/api/v1/calibration/display/status");
+  const {dimensions} = await response.json();
+  if (!dimensions) return "";
+  const [width, height] = dimensions;
+  const expected = 16 / 9;
+  const warning = Math.abs(width / height / expected - 1) > .03
+    ? " Aspect ratio differs from the target TV’s 16:9 format." : "";
+  return `Rendered at ${width} × ${height} browser pixels.${warning}`;
+}
+
+$("show-diagnostic").addEventListener("click", async () => {
+  const output = $("display-diagnostics");
+  if (scanning) return;
+  const kind = $("diagnostic-pattern").value;
+  let target = {kind};
+  if (kind.startsWith("gray_")) {
+    const bit = $("gray-bit");
+    if (!bit.reportValidity()) return;
+    target = {kind:"gray_code", vertical:kind === "gray_x", bit:bit.valueAsNumber,
+      inverse:$("gray-inverse").checked};
+  }
+  if (!await configureMeasurement().then(() => true, error => {
+    output.textContent = error.message;
+    return false;
+  })) return;
+  try {
+    const {id} = await observe(target, () => false);
+    const geometry = await reportDisplayGeometry();
+    if (!validated) {
+      output.textContent = `${geometry} Validate a geometry profile to compare this pattern with the camera image.`;
+      return;
+    }
+    const response = await request(`${patternPath}/${id}/validate`, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:validated,
+    });
+    const result = await response.json();
+    const issues = result.edges?.flatMap((edge, index) => edge === null || edge < .5
+      ? [["top", "right", "bottom", "left"][index]] : []);
+    const edges = issues?.length ? ` Check the ${issues.join(", ")} edge for clipping or obstruction.` : "";
+    output.textContent = `${geometry} ${result.matched ? "Camera pattern matched." : "Camera pattern differed."}${edges}`;
+  } catch (error) { output.textContent = error.message; }
+});
+$("clear-diagnostic").addEventListener("click", async () => {
+  if (scanning) return;
+  try {
+    await request(patternPath, {method:"DELETE"});
+    $("display-diagnostics").textContent = "";
+  } catch (error) { $("display-diagnostics").textContent = error.message; }
+});
+
+async function observe(target, abort = () => canceled) {
   const command = await (await request(patternPath, {
     method: "POST",
     headers: {"Content-Type":"application/json"},
     body: JSON.stringify(target),
   })).json();
   const deadline = performance.now() + 10000;
-  while (!canceled && performance.now() < deadline) {
+  while (!abort() && performance.now() < deadline) {
     await sleep(150);
-    if (canceled) break;
+    if (abort()) break;
     const response = await request(`${patternPath}/${command.id}/result`);
-    if (response.status === 200) return (await response.json()).observation;
+    if (response.status === 200) return {id:command.id, observation:(await response.json()).observation};
   }
-  throw new Error(canceled ? "Scan stopped." : "No fresh camera frame. Check that the TV page is following calibration.");
+  throw new Error(abort() ? "Scan stopped." : "No fresh camera frame. Check that the TV display is paired and fullscreen.");
 }
 
 $("auto").addEventListener("click", async () => {
   if (scanning || !capture) return;
   scanning = true;
   canceled = false;
+  paused = false;
+  restart = false;
+  $("pause-auto").textContent = "Pause after current point";
+  $("pause-auto").disabled = false;
+  $("restart-auto").disabled = false;
   $("auto").disabled = true;
   $("cancel-auto").disabled = false;
   for (const id of ["grid", "point", "clear", "import", "freeze", "review"]) $(id).disabled = true;
   invalidate();
   try {
-    say("Waiting for the TV page and a black baseline.");
+    await configureMeasurement();
+    say("Waiting for the TV display and a black baseline.");
     await observe({kind:"black"});
     let missed = 0;
     for (let index = 0; index < points.length && !canceled; index++) {
-      if (index && index % 40 === 0) await observe({kind:"black"});
+      let refreshBaseline = index && index % 40 === 0;
+      if (paused) {
+        await request(patternPath, {method:"DELETE"});
+        say("Scan paused.");
+        while (paused && !canceled) await sleep(150);
+        if (canceled) break;
+        refreshBaseline = true;
+      }
+      if (refreshBaseline) await observe({kind:"black"});
       $("point").value = index + 1;
       say(`Locating point ${index + 1} of ${points.length}…`);
       const x = (index % grid[0]) / (grid[0] - 1);
       const y = Math.floor(index / grid[0]) / (grid[1] - 1);
       try {
-        const observation = await observe({kind:"marker", x, y});
+        const {observation} = await observe({kind:"marker", x, y});
         points[index] = observation.point;
         render();
       } catch (error) {
@@ -265,7 +378,15 @@ $("auto").addEventListener("click", async () => {
         missed++;
       }
     }
-    if (!canceled) say(`Scan finished. ${missed} points need manual verification. Validate coverage before exporting.`);
+    if (!canceled) {
+      const outer = points.filter((point, index) => {
+        const x = index % grid[0], y = Math.floor(index / grid[0]);
+        return !point && (x === 0 || y === 0 || x === grid[0] - 1 || y === grid[1] - 1);
+      }).length;
+      const geometry = await reportDisplayGeometry();
+      const coverage = outer ? ` ${outer} edge points are missing. Check overscan, obstructions and camera framing.` : "";
+      say(`Scan finished. ${missed} points need manual verification.${coverage} ${geometry}`);
+    }
   } catch (error) {
     say(canceled ? "Scan stopped." : error.message);
   } finally {
@@ -273,11 +394,23 @@ $("auto").addEventListener("click", async () => {
     scanning = false;
     for (const id of ["auto", "grid", "point", "clear", "import", "freeze", "review"]) $(id).disabled = false;
     $("cancel-auto").disabled = true;
+    $("pause-auto").disabled = true;
+    $("restart-auto").disabled = true;
+    if (restart) $("auto").click();
   }
 });
+$("pause-auto").addEventListener("click", () => {
+  paused = !paused;
+  $("pause-auto").textContent = paused ? "Resume scan" : "Pause after current point";
+});
+$("restart-auto").addEventListener("click", () => {
+  restart = true;
+  canceled = true;
+});
+
 $("cancel-auto").addEventListener("click", () => {
   canceled = true;
-  say("Scan stopped.");
+  say("Scan canceled.");
 });
 
 let regional;
@@ -300,7 +433,7 @@ async function capturePatch(rgb, profile) {
     const response = await request(`${patchPath}/${command.id}`);
     if (response.status === 200) return response.json();
   }
-  throw new Error(canceled ? "Color measurement stopped." : "No settled camera frame. Check that the TV page is following calibration.");
+  throw new Error(canceled ? "Color measurement stopped." : "No settled camera frame. Check that the TV display is paired and fullscreen.");
 }
 
 function drawRegions(result) {
@@ -335,6 +468,7 @@ $("measure-color").addEventListener("click", async () => {
   $("apply-regional").disabled = true;
   $("color-status").textContent = "Measuring black baseline…";
   try {
+    await configureMeasurement();
     const baseline = await capturePatch([0, 0, 0], profile);
     const patches = [];
     const patterns = [

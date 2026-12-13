@@ -8,8 +8,33 @@
   <script src="/calibration.js" defer></script>
 </head>
 <body>
-  <header><h1>Camera calibration</h1><nav><a href="/">Dashboard</a><a href="/patterns" target="_blank" rel="noopener">TV patterns</a></nav></header>
+  <header><h1>Camera calibration</h1><nav><a href="/">Dashboard</a><a href="/patterns" target="_blank" rel="noopener">Manual patterns</a></nav></header>
   <main>
+    <section>
+      <h2>Calibration display</h2>
+      <p>Open <a href="/calibration/display" target="_blank" rel="noopener">the display page</a> on the television. Generate a code and enter it there. <a href="/calibration/calibration.mp4" download>Download the fallback video</a> for manual calibration.</p>
+      <div class="controls">
+        <label>Calibration administrator key <input id="calibration-key" type="password" autocomplete="off"></label>
+        <label>Settling time in ms <input id="settling-ms" type="number" min="100" max="3000" value="400"></label>
+        <label>Frames per measurement <input id="measurement-frames" type="number" min="1" max="12" value="4"></label>
+        <button id="pair-display">Generate pairing code</button>
+      </div>
+      <div class="controls">
+        <label>Diagnostic pattern <select id="diagnostic-pattern">
+          <option value="boundary">Screen boundary</option>
+          <option value="checkerboard">Checkerboard</option>
+          <option value="ramp">Grayscale ramp</option>
+          <option value="gray_x">Gray-code vertical stripes</option>
+          <option value="gray_y">Gray-code horizontal stripes</option>
+        </select></label>
+        <label>Gray-code bit <input id="gray-bit" type="number" min="0" max="7" value="7"></label>
+        <label><input id="gray-inverse" type="checkbox"> Invert Gray code</label>
+        <button id="show-diagnostic">Show pattern</button>
+        <button id="clear-diagnostic">Clear display</button>
+      </div>
+      <p id="display-diagnostics" role="status"></p>
+      <p id="pair-status" role="status"></p>
+    </section>
     <p id="mode" role="status">Reading camera mode…</p>
     <p>Show a boundary or grid marker on the TV. Freeze a camera frame, select the corresponding grid point, then click its location in the camera image.</p>
     <p>Center the camera above the TV and tilt it until all four edges are visible. Leave hidden points unset.</p>
@@ -26,8 +51,10 @@
     </div>
     <div class="controls">
       <button id="auto">Find grid points automatically</button>
-      <button id="cancel-auto" disabled>Stop scan</button>
-      <p>On the TV pattern page, turn on Follow calibration and enter fullscreen.</p>
+      <button id="pause-auto" disabled>Pause after current point</button>
+      <button id="cancel-auto" disabled>Cancel scan</button>
+      <button id="restart-auto" disabled>Restart scan</button>
+      <p>Pair the fullscreen TV display before starting an automatic scan.</p>
     </div>
     <canvas class="pattern-display" id="frame" width="640" height="480" aria-label="Frozen camera preview with calibration points"></canvas>
     <div class="controls">
@@ -44,7 +71,7 @@
     <p id="status" role="status"></p>
     <section aria-labelledby="regional-title">
       <h2 id="regional-title">Regional color calibration</h2>
-      <p>Validate the geometry first. Lock exposure and white balance, then leave the TV pattern page following calibration.</p>
+      <p>Validate the geometry first. Lock exposure and white balance, then pair the TV display.</p>
       <div class="controls">
         <button id="measure-color" disabled>Measure color patches</button>
         <button id="apply-regional" disabled>Apply regional correction</button>

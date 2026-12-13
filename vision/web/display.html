@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Calibration display · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/display.js" defer></script>
+</head>
+<body class="calibration-display">
+  <canvas id="calibration-screen" aria-label="Calibration pattern"></canvas>
+  <form id="display-pair">
+    <h1>Pair calibration display</h1>
+    <label>Pairing code <input id="display-code" autocapitalize="off" autocomplete="off" maxlength="16" required></label>
+    <button>Pair and enter fullscreen</button>
+    <p id="display-state" role="status"></p>
+  </form>
+</body>
+</html>
