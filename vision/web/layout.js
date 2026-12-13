@@ -189,6 +189,42 @@ $("download").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 });
 
+$("download-named").addEventListener("click", async () => {
+  const name = $("layout-name").value.trim();
+  const status = $("status");
+  if (!name || !zones.length) {
+    status.textContent = "Enter a layout name.";
+    return;
+  }
+  const draft = structuredClone(zones);
+  const button = $("download-named");
+  button.disabled = true;
+  try {
+    const backup = await fetch("/api/v1/config");
+    if (!backup.ok) throw new Error("Could not load startup configuration.");
+    const config = await backup.json();
+    config.led_layouts = {...config.led_layouts, [name]: draft};
+    config.active_led_layout = name;
+    config.output_enabled = false;
+    const response = await fetch("/api/v1/config/validate", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(config),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Layout configuration is invalid.");
+    const url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2) + "\n"], {type:"application/json"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "vision-config-with-layout.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    status.textContent = "Downloaded configuration with the named layout selected and UDP disabled.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 fetch("/api/v1/mode").then(response => {
   if (!response.ok) throw new Error("Could not load the configured layout.");
   return response.json();

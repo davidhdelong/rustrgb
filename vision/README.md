@@ -80,6 +80,12 @@ vision/target/release/rustrgb-vision --apply-config vision-config-validated.json
 
 Vision retains the previous valid configuration as `config.json.previous`. If the startup file is missing or damaged, Vision can start from that backup with UDP output disabled. Settings reports recovery, and the damaged file is available for inspection. To restore the backup explicitly, use it as the input to `--apply-config`. The command preserves the permissions of an existing destination. Save a copy of the profile directory separately to back up saved calibrations and the selected profile.
 
+### Name and reuse capture and layout settings
+
+Use **Settings** to choose a camera preset and LED layout. Enter a name in **Save camera preset as** to create a preset from the selected camera with the current frame rate. Use **Download configuration with named layout** in the LED layout editor to add and select the current draft under a name. An exported selection change disables UDP pending a check of calibration and strip order. Apply the downloaded file and restart Vision.
+
+In JSON, `camera_profiles` maps names to the same values accepted by `camera`. The `led_layouts` map holds named arrays of zones. Set `active_camera_profile` and `active_led_layout` to select entries. Leave a selector null to use its inline settings. Saved television calibration profiles continue to be selected separately from the Calibration page.
+
 ## Prepare for future installation
 
 Run these commands only when deployment is authorized. Build the release on the target or with a compatible x86-64 Linux toolchain and verify it on a development host first.

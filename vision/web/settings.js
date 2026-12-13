@@ -35,6 +35,18 @@ async function normalize(body) {
   return result;
 }
 
+function selectedCamera() {
+  const name = $("camera-profile").value;
+  return name ? backup.camera_profiles[name] : backup.camera;
+}
+
+function showCamera() {
+  const camera = selectedCamera();
+  $("camera-mode").textContent = `${camera.backend} · ${camera.size.join(" × ")}`;
+  $("camera-fps").value = camera.fps;
+}
+
+$("camera-profile").addEventListener("change", showCamera);
 $("loss-mode").addEventListener("change", updateConditions);
 $("output-enabled").addEventListener("change", updateConditions);
 $("edit-settings").addEventListener("submit", async event => {
@@ -42,12 +54,22 @@ $("edit-settings").addEventListener("submit", async event => {
   const status = $("edit-status");
   const button = $("download-settings");
   const mode = $("loss-mode").value;
+  const selected = $("camera-profile").value || null;
+  const presetName = $("camera-profile-name").value.trim() || selected;
+  const layout = $("layout-profile").value || null;
+  const camera = {...selectedCamera(), fps:$("camera-fps").valueAsNumber};
+  const newCamera = selected !== backup.active_camera_profile;
+  const newLayout = layout !== backup.active_led_layout;
   const draft = {
     ...backup,
-    camera: {...backup.camera, fps:$("camera-fps").valueAsNumber},
+    camera: presetName ? backup.camera : camera,
+    camera_profiles: presetName ? {...backup.camera_profiles, [presetName]:camera} : backup.camera_profiles,
+    active_camera_profile: presetName,
+    active_led_layout: layout,
+    calibration_profile: newCamera ? null : backup.calibration_profile,
     camera_timeout_ms: $("camera-timeout").valueAsNumber,
     reconnect_ms: $("reconnect").valueAsNumber,
-    output_enabled: $("output-enabled").checked,
+    output_enabled: !(newCamera || newLayout) && $("output-enabled").checked,
     destination: $("destination").value.trim() || null,
     output_fps: $("output-fps").valueAsNumber,
     on_camera_loss: mode === "release" ? {mode} : {mode, duration_ms:$("loss-time").valueAsNumber},
@@ -61,7 +83,9 @@ $("edit-settings").addEventListener("submit", async event => {
   try {
     const config = await normalize(JSON.stringify(draft));
     download(config, "vision-config-edited.json");
-    status.textContent = "Settings downloaded. Apply the file with --apply-config, then restart Vision.";
+    status.textContent = newCamera || newLayout
+      ? "Settings downloaded with UDP disabled. Verify calibration and strip order for the new selection before enabling output."
+      : "Settings downloaded. Apply the file with --apply-config, then restart Vision.";
   } catch (error) {
     status.textContent = error.message;
   } finally {
@@ -74,8 +98,13 @@ fetch("/api/v1/config").then(response => {
   return response.json();
 }).then(config => {
   backup = config;
-  $("camera-mode").textContent = `${config.camera.backend} · ${config.camera.size.join(" × ")}`;
-  $("camera-fps").value = config.camera.fps;
+  const cameras = Object.keys(config.camera_profiles);
+  const layouts = Object.keys(config.led_layouts);
+  $("camera-profile").append(...cameras.map(name => new Option(name, name)));
+  $("layout-profile").append(...layouts.map(name => new Option(name, name)));
+  $("camera-profile").value = config.active_camera_profile ?? "";
+  $("layout-profile").value = config.active_led_layout ?? "";
+  showCamera();
   $("camera-timeout").value = config.camera_timeout_ms;
   $("reconnect").value = config.reconnect_ms;
   $("output-enabled").checked = config.output_enabled;

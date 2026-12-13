@@ -21,7 +21,7 @@ use rustrgb_vision::{
     profile::{CaptureIdentity, Profile, Store},
     replay::Replay,
     runtime::{AdaptiveSampling, Options, Source, SyntheticSource, Worker},
-    sampling::{SamplingMap, perimeter},
+    sampling::SamplingMap,
     scenario::Scenario,
     synthetic,
     web::{self, AppState, ProfileState},
@@ -70,10 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     config.validate()?;
     let startup_config = serde_json::to_value(&config)?;
-    let mut layout = match config.led_layout {
-        Some(layout) => layout,
-        None => perimeter(config.counts, config.start_index, config.clockwise)?,
-    };
+    let mut layout = config.startup_layout()?;
+    let camera = config.startup_camera()?.clone();
     let store = config.profile_directory.clone().map(Store::new);
     let saved = store.as_ref().and_then(|store| match store.active() {
         Ok(profile) => profile,
@@ -101,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         calibration: Some(marker_session.clone()),
         profile_name: None,
     };
-    let (mesh, capture, source, requested_fps, calibrated, profile_name) = match config.camera {
+    let (mesh, capture, source, requested_fps, calibrated, profile_name) = match camera {
         Camera::Synthetic {
             size,
             fps,
@@ -312,6 +310,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "start_index": config.start_index,
         "clockwise": config.clockwise,
         "led_layout": configured_layout,
+        "active_camera_profile": config.active_camera_profile,
+        "active_led_layout": config.active_led_layout,
         "sampling_depths": depths,
         "sampling_density": density,
         "sampling_method": config.sampling_method,

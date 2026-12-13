@@ -29,10 +29,14 @@ pub const MAX_CONFIG_BYTES: usize = 1 << 20;
 pub struct Config {
     pub version: u32,
     pub camera: Camera,
+    pub camera_profiles: BTreeMap<String, Camera>,
+    pub active_camera_profile: Option<String>,
     pub counts: [usize; 4],
     pub start_index: usize,
     pub clockwise: bool,
     pub led_layout: Option<Vec<Zone>>,
+    pub led_layouts: BTreeMap<String, Vec<Zone>>,
+    pub active_led_layout: Option<String>,
     pub sampling_depths: [f32; 2],
     pub sampling_density: [usize; 2],
     pub sampling_method: Method,
@@ -54,7 +58,7 @@ pub struct Config {
     pub profile_directory: Option<PathBuf>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Camera {
     Synthetic {
@@ -111,10 +115,14 @@ impl Default for Config {
                 seed: default_seed(),
                 faults: Faults::default(),
             },
+            camera_profiles: BTreeMap::new(),
+            active_camera_profile: None,
             counts: [86, 49, 86, 49],
             start_index: 0,
             clockwise: true,
             led_layout: None,
+            led_layouts: BTreeMap::new(),
+            active_led_layout: None,
             sampling_depths: [0.02, 0.06],
             sampling_density: [8, 4],
             sampling_method: Method::Mean,
@@ -218,6 +226,30 @@ impl Config {
         Ok(config)
     }
 
+    pub fn startup_camera(&self) -> Result<&Camera, &'static str> {
+        match &self.active_camera_profile {
+            Some(name) => self
+                .camera_profiles
+                .get(name)
+                .ok_or("unknown camera profile"),
+            None => Ok(&self.camera),
+        }
+    }
+
+    pub fn startup_layout(&self) -> Result<Vec<Zone>, &'static str> {
+        if let Some(name) = &self.active_led_layout {
+            return self
+                .led_layouts
+                .get(name)
+                .cloned()
+                .ok_or("unknown LED layout");
+        }
+        match &self.led_layout {
+            Some(zones) => Ok(zones.clone()),
+            None => perimeter(self.counts, self.start_index, self.clockwise),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn select_capture(
         &mut self,
@@ -226,6 +258,9 @@ impl Config {
         fps: u16,
         encoding: PixelFormat,
     ) -> bool {
+        let current = self.startup_camera().unwrap_or(&self.camera);
+        self.camera = current.clone();
+        self.active_camera_profile = None;
         if let Camera::V4l2 {
             device: current_device,
             size: current_size,
@@ -276,14 +311,25 @@ impl Config {
         {
             return Err("invalid sampling configuration");
         }
-        let count = if let Some(zones) = &self.led_layout {
-            if zones.is_empty() || zones.len() > 1000 || zones.iter().any(|zone| !zone.is_valid()) {
-                return Err("invalid custom LED layout");
-            }
-            zones.len()
+        if self.camera_profiles.len() > 16 || self.led_layouts.len() > 16 {
+            return Err("too many camera profiles or LED layouts");
+        }
+        for (name, camera) in &self.camera_profiles {
+            validate_name(name)?;
+            camera.validate()?;
+        }
+        for (name, zones) in &self.led_layouts {
+            validate_name(name)?;
+            validate_zones(zones)?;
+        }
+        if let Some(zones) = &self.led_layout {
+            validate_zones(zones)?;
         } else {
-            perimeter(self.counts, self.start_index, self.clockwise)?.len()
-        };
+            perimeter(self.counts, self.start_index, self.clockwise)?;
+        }
+        self.camera.validate()?;
+        self.startup_camera()?;
+        let count = self.startup_layout()?.len();
         if self.output_enabled && count > CONTROLLER_MAX_LEDS {
             return Err("layout exceeds the RustRGB firmware LED limit");
         }
@@ -295,12 +341,16 @@ impl Config {
             return Err("too many custom color profiles");
         }
         for (name, color) in &self.color_profiles {
-            if name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-                return Err("invalid color profile name");
-            }
+            validate_name(name)?;
             color.validate()?;
         }
-        let (size, fps) = match &self.camera {
+        Ok(())
+    }
+}
+
+impl Camera {
+    fn validate(&self) -> Result<(), &'static str> {
+        let (size, fps) = match self {
             Camera::Synthetic {
                 size,
                 fps,
@@ -352,6 +402,20 @@ impl Config {
     }
 }
 
+fn validate_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        return Err("invalid profile or layout name");
+    }
+    Ok(())
+}
+
+fn validate_zones(zones: &[Zone]) -> Result<(), &'static str> {
+    if zones.is_empty() || zones.len() > 1000 || zones.iter().any(|zone| !zone.is_valid()) {
+        return Err("invalid custom LED layout");
+    }
+    Ok(())
+}
+
 fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
@@ -386,6 +450,62 @@ fn sidecar(path: &Path, suffix: &str) -> io::Result<PathBuf> {
     let mut name = name.to_os_string();
     name.push(suffix);
     Ok(path.with_file_name(name))
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::*;
+
+    #[test]
+    fn named_selections_are_resolved_and_missing_names_are_rejected() {
+        let mut input = serde_json::to_value(Config::default()).unwrap();
+        input["camera_profiles"] = serde_json::json!({
+            "Desk": {"backend":"synthetic","size":[320,240],"fps":30}
+        });
+        input["led_layouts"] = serde_json::json!({
+            "Desk strip": perimeter([4, 2, 4, 2], 0, true).unwrap()
+        });
+        input["active_camera_profile"] = "Desk".into();
+        input["active_led_layout"] = "Desk strip".into();
+        let config = Config::from_json(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert!(matches!(
+            config.startup_camera().unwrap(),
+            Camera::Synthetic {
+                size: [320, 240],
+                fps: 30,
+                ..
+            }
+        ));
+        assert_eq!(config.startup_layout().unwrap().len(), 12);
+        assert!(matches!(
+            config.camera,
+            Camera::Synthetic {
+                size: [640, 480],
+                ..
+            }
+        ));
+        input["active_led_layout"] = "missing".into();
+        assert!(Config::from_json(&serde_json::to_vec(&input).unwrap()).is_err());
+    }
+
+    #[test]
+    fn firmware_limit_applies_to_the_selected_named_layout() {
+        let mut config = Config {
+            output_enabled: true,
+            destination: Some("127.0.0.1:19447".parse().unwrap()),
+            active_led_layout: Some("Large test".into()),
+            ..Config::default()
+        };
+        config
+            .led_layouts
+            .insert("Large test".into(), perimeter([100; 4], 0, true).unwrap());
+        assert_eq!(
+            config.validate(),
+            Err("layout exceeds the RustRGB firmware LED limit")
+        );
+        config.output_enabled = false;
+        config.validate().unwrap();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

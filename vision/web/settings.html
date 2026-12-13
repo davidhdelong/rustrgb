@@ -19,6 +19,9 @@
           <fieldset id="startup-fields" disabled>
             <legend>Capture and output</legend>
             <div class="color-fields">
+              <label>Camera preset <select id="camera-profile"><option value="">Inline camera</option></select></label>
+              <label>Save camera preset as <input id="camera-profile-name" maxlength="64" placeholder="Optional"></label>
+              <label>LED layout <select id="layout-profile"><option value="">Inline layout</option></select></label>
               <label>Camera rate (FPS) <input id="camera-fps" type="number" min="1" max="120" required></label>
               <label>Camera timeout (ms) <input id="camera-timeout" type="number" min="50" max="5000" required></label>
               <label>Reconnect interval (ms) <input id="reconnect" type="number" min="25" max="60000" required></label>
