@@ -35,6 +35,7 @@ use crate::{
     regional::{GRID, Measurements, Sampler},
     runtime::{AdaptiveSampling, CalibrationUpdate, ColorControl, LedIdentification, Snapshots},
     sampling::Zone,
+    scan::{Action as ScanAction, GridScan},
 };
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ pub struct AppState {
     pub startup_config: Value,
     pub calibration: Session,
     pub display: DisplaySession,
+    pub scan: GridScan,
     pub calibration_key: Option<Arc<str>>,
     pub profiles: Option<ProfileState>,
     pub color: ColorControl,
@@ -166,6 +168,12 @@ pub fn router(state: AppState) -> Router {
                     include_bytes!("../assets/calibration.mp4").as_slice(),
                 )
             }),
+        )
+        .route(
+            "/api/v1/calibration/scan",
+            get(scan_status)
+                .post(control_scan)
+                .layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/v1/calibration/display/socket", get(display_socket))
         .route("/api/v1/calibration/display/pair", post(pair_display))
@@ -333,7 +341,9 @@ async fn authorize_calibration(
 ) -> Response {
     let path = request.uri().path();
     if path.starts_with("/api/v1/calibration/")
-        && (!request.method().is_safe() || path.ends_with("/display/status"))
+        && (!request.method().is_safe()
+            || path.ends_with("/display/status")
+            || path.ends_with("/scan"))
         && path != "/api/v1/calibration/validate"
         && path != "/api/v1/calibration/regional/fit"
     {
@@ -353,6 +363,31 @@ async fn authorize_calibration(
         }
     }
     next.run(request).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanCommand {
+    action: ScanAction,
+    grid: Option<[usize; 2]>,
+}
+
+async fn scan_status(State(state): State<AppState>) -> Json<crate::scan::Status> {
+    Json(state.scan.status())
+}
+
+async fn control_scan(State(state): State<AppState>, Json(request): Json<ScanCommand>) -> Response {
+    match state.scan.control(
+        request.action,
+        request.grid,
+        state.calibration,
+        state.display,
+        state.snapshots,
+        state.shutdown,
+    ) {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => pattern_error(StatusCode::CONFLICT, error),
+    }
 }
 
 async fn pair_display(State(state): State<AppState>) -> Response {
@@ -577,14 +612,24 @@ async fn pattern(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn issue_pattern(State(state): State<AppState>, Json(target): Json<Target>) -> Response {
-    match state.calibration.issue(target, Instant::now()) {
-        Ok(command) => Json(serde_json::json!(command)).into_response(),
-        Err(error) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+    match state
+        .scan
+        .while_idle(|| state.calibration.issue(target, Instant::now()))
+    {
+        Some(Ok(command)) => Json(serde_json::json!(command)).into_response(),
+        Some(Err(error)) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+        None => pattern_error(StatusCode::CONFLICT, "a grid scan is active"),
     }
 }
 
 async fn cancel_pattern(State(state): State<AppState>) -> StatusCode {
-    state.calibration.cancel();
+    if state
+        .scan
+        .while_idle(|| state.calibration.cancel())
+        .is_none()
+    {
+        return StatusCode::CONFLICT;
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -592,13 +637,16 @@ async fn configure_display(
     State(state): State<AppState>,
     Json(settings): Json<MeasurementSettings>,
 ) -> Response {
-    if state.calibration.configure(settings) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        pattern_error(
+    match state
+        .scan
+        .while_idle(|| state.calibration.configure(settings))
+    {
+        Some(true) => StatusCode::NO_CONTENT.into_response(),
+        Some(false) => pattern_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "choose 100–3000 ms settling and 1–12 frames",
-        )
+        ),
+        None => pattern_error(StatusCode::CONFLICT, "a grid scan is active"),
     }
 }
 
@@ -948,13 +996,17 @@ async fn regional_patch(
     let result = tokio::task::spawn_blocking(move || {
         let mesh = request.profile.mesh()?;
         let sampler = Sampler::new(&mesh, GRID)?;
-        state
-            .calibration
-            .issue_patch(request.rgb, sampler, Instant::now())
+        Ok::<_, &'static str>(state.scan.while_idle(|| {
+            state
+                .calibration
+                .issue_patch(request.rgb, sampler, Instant::now())
+        }))
     })
     .await;
     match result {
-        Ok(Ok(command)) => Json(command).into_response(),
+        Ok(Ok(Some(Ok(command)))) => Json(command).into_response(),
+        Ok(Ok(Some(Err(error)))) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+        Ok(Ok(None)) => pattern_error(StatusCode::CONFLICT, "a grid scan is active"),
         Ok(Err(error)) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

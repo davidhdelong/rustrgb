@@ -21,6 +21,7 @@ pub mod regional;
 pub mod replay;
 pub mod runtime;
 pub mod sampling;
+pub mod scan;
 pub mod scenario;
 pub mod synthetic;
 pub mod temporal;

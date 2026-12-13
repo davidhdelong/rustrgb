@@ -58,6 +58,7 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
             shutdown: Arc::clone(&shutdown),
             calibration: Default::default(),
             display: Default::default(),
+            scan: Default::default(),
             calibration_key: Some(Arc::from("local-test-key")),
             profiles: None,
             color: worker.color_control(),

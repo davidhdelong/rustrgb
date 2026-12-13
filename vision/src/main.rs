@@ -353,6 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         startup_config,
         calibration: marker_session,
         display: Default::default(),
+        scan: Default::default(),
         calibration_key,
         color: worker.color_control(),
         diagnostics: worker.diagnostics(),

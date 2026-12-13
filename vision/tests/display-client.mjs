@@ -112,6 +112,41 @@ try {
   }
   assert.equal((await admin("/pattern", "DELETE")).status, 204);
   await display.read(value => value.type === "pattern" && value.command === null);
+  assert.equal((await fetch(base + endpoint + "/scan")).status, 401);
+  const control = async (action, grid) => {
+    const response = await admin("/scan", "POST", {action, grid});
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  const scanStatus = async () => (await admin("/scan", "GET")).json();
+  const measuredMarkers = new Set();
+  const acknowledge = event => {
+    const message = JSON.parse(event.data);
+    if (message.command?.target.kind === "marker") measuredMarkers.add(message.command.id);
+    if (message.command) display.connection.send(JSON.stringify({
+      type:"acknowledge", id:message.command.id, dimensions:[1920,1080],
+    }));
+  };
+  display.connection.addEventListener("message", acknowledge);
+  assert.equal((await control("start", [3,3])).phase, "running");
+  assert.equal((await admin("/pattern", "POST", {kind:"black"})).status, 409);
+  const paused = await control("pause");
+  assert.equal(paused.phase, "paused");
+  await sleep(400);
+  assert.equal((await scanStatus()).completed, paused.completed);
+  assert.equal((await control("resume")).phase, "running");
+  // Only the display remains active. Vision issues all subsequent patterns.
+  for (let attempt = 0; attempt < 160 && measuredMarkers.size < 9; attempt++) await sleep(50);
+  assert.equal(measuredMarkers.size, 9);
+  await sleep(800);
+  const complete = await scanStatus();
+  assert.equal(complete.phase, "complete", JSON.stringify(complete));
+  assert.equal(complete.completed, 9);
+  assert.equal(complete.observations.length, 9);
+  assert.ok(complete.observations.some(point => point !== null));
+  assert.equal((await control("restart")).completed, 0);
+  assert.equal((await control("cancel")).phase, "canceled");
+  display.connection.removeEventListener("message", acknowledge);
   const disconnected = await admin("/pattern", "POST", {kind:"black"});
   const pending = await disconnected.json();
   await display.read(value => value.command?.id === pending.id);

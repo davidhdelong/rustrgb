@@ -253,8 +253,9 @@ $("pair-display").addEventListener("click", async () => {
 const patternPath = "/api/v1/calibration/pattern";
 let scanning = false;
 let canceled = false;
-let paused = false;
-let restart = false;
+let gridPhase;
+let scanPoll = false;
+let scanCommandPending = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function configureMeasurement() {
@@ -344,80 +345,96 @@ async function observe(target, abort = () => canceled) {
   throw new Error(abort() ? "Scan stopped." : "No fresh camera frame. Check that the TV display is paired and fullscreen.");
 }
 
-$("auto").addEventListener("click", async () => {
-  if (scanning || !capture) return;
-  scanning = true;
-  canceled = false;
-  paused = false;
-  restart = false;
-  $("pause-auto").textContent = "Pause after current point";
-  $("pause-auto").disabled = false;
-  $("restart-auto").disabled = false;
-  $("auto").disabled = true;
-  $("cancel-auto").disabled = false;
-  for (const id of ["grid", "point", "clear", "import", "freeze", "review"]) $(id).disabled = true;
-  invalidate();
-  try {
-    await configureMeasurement();
-    say("Waiting for the TV display and a black baseline.");
-    await observe({kind:"black"});
-    let missed = 0;
-    for (let index = 0; index < points.length && !canceled; index++) {
-      let refreshBaseline = index && index % 40 === 0;
-      if (paused) {
-        await request(patternPath, {method:"DELETE"});
-        say("Scan paused.");
-        while (paused && !canceled) await sleep(150);
-        if (canceled) break;
-        refreshBaseline = true;
-      }
-      if (refreshBaseline) await observe({kind:"black"});
-      $("point").value = index + 1;
-      say(`Locating point ${index + 1} of ${points.length}…`);
-      const x = (index % grid[0]) / (grid[0] - 1);
-      const y = Math.floor(index / grid[0]) / (grid[1] - 1);
-      try {
-        const {observation} = await observe({kind:"marker", x, y});
-        points[index] = observation.point;
-        render();
-      } catch (error) {
-        if (!/insufficient contrast|too much of the image|too small or ambiguous/.test(error.message)) throw error;
-        missed++;
-      }
-    }
-    if (!canceled) {
-      const outer = points.filter((point, index) => {
-        const x = index % grid[0], y = Math.floor(index / grid[0]);
-        return !point && (x === 0 || y === 0 || x === grid[0] - 1 || y === grid[1] - 1);
-      }).length;
-      const geometry = await reportDisplayGeometry();
-      const coverage = outer ? ` ${outer} edge points are missing. Check overscan, obstructions and camera framing.` : "";
-      say(`Scan finished. ${missed} points need manual verification.${coverage} ${geometry}`);
-    }
-  } catch (error) {
-    say(canceled ? "Scan stopped." : error.message);
-  } finally {
-    await request(patternPath, {method:"DELETE"}).catch(() => {});
-    scanning = false;
-    for (const id of ["auto", "grid", "point", "clear", "import", "freeze", "review"]) $(id).disabled = false;
-    $("cancel-auto").disabled = true;
-    $("pause-auto").disabled = true;
-    $("restart-auto").disabled = true;
-    if (restart) $("auto").click();
-  }
-});
-$("pause-auto").addEventListener("click", () => {
-  paused = !paused;
-  $("pause-auto").textContent = paused ? "Resume scan" : "Pause after current point";
-});
-$("restart-auto").addEventListener("click", () => {
-  restart = true;
-  canceled = true;
-});
+const scanPath = "/api/v1/calibration/scan";
+const gridActions = ["grid", "point", "clear", "import", "freeze", "review", "show-diagnostic", "measure-color"];
 
+function showScan(status) {
+  if (status.phase === "idle") {
+    say("No scan has started.");
+    return;
+  }
+  const wasActive = gridPhase === "running" || gridPhase === "paused";
+  gridPhase = status.phase;
+  const active = gridPhase === "running" || gridPhase === "paused";
+  if (!wasActive) invalidate();
+  scanning = active;
+  grid = status.grid;
+  points = status.observations;
+  $("grid").value = grid.join("x");
+  $("point").max = points.length;
+  $("point").value = Math.min(points.length, status.completed + 1);
+  render();
+  for (const id of gridActions) $(id).disabled = active;
+  $("measure-color").disabled = active || !validated;
+  $("auto").disabled = active;
+  $("pause-auto").disabled = !active;
+  $("pause-auto").textContent = gridPhase === "paused" ? "Resume scan" : "Pause scan";
+  $("cancel-auto").disabled = !active;
+  $("restart-auto").disabled = false;
+  if (active) {
+    say(`${gridPhase === "paused" ? "Scan paused." : "Scanning."} ${status.completed} of ${points.length} points measured.`);
+  } else if (gridPhase === "complete") {
+    const missed = points.filter(point => !point).length;
+    const outer = points.filter((point, index) => {
+      const x = index % grid[0], y = Math.floor(index / grid[0]);
+      return !point && (x === 0 || y === 0 || x === grid[0] - 1 || y === grid[1] - 1);
+    }).length;
+    say(`Scan finished. ${missed} points need manual verification.${outer ? ` ${outer} edge points are missing.` : ""}`);
+    reportDisplayGeometry().then(geometry => { $("display-diagnostics").textContent = geometry; }).catch(() => {});
+  } else {
+    say(status.error || "Scan canceled.");
+  }
+}
+
+async function followScan() {
+  if (scanPoll) return;
+  scanPoll = true;
+  try {
+    do {
+      showScan(await (await request(scanPath)).json());
+      if (gridPhase !== "running" && gridPhase !== "paused") break;
+      await sleep(350);
+    } while (true);
+  } catch (error) {
+    scanning = false;
+    $("auto").disabled = false;
+    for (const id of gridActions) $(id).disabled = false;
+    $("measure-color").disabled = !validated;
+    say(error.message);
+  } finally {
+    scanPoll = false;
+  }
+}
+
+async function controlScan(action) {
+  if (scanCommandPending) return;
+  scanCommandPending = true;
+  try {
+    if (action === "start") await configureMeasurement();
+    const response = await request(scanPath, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(action === "start" ? {action, grid} : {action}),
+    });
+    showScan(await response.json());
+    if (gridPhase === "running" || gridPhase === "paused") followScan();
+  } catch (error) {
+    say(error.message);
+  } finally {
+    scanCommandPending = false;
+  }
+}
+
+$("auto").addEventListener("click", () => { if (!scanning && capture) controlScan("start"); });
+$("attach-scan").addEventListener("click", () => { if (capture) followScan(); });
+$("pause-auto").addEventListener("click", () => controlScan(gridPhase === "paused" ? "resume" : "pause"));
+$("restart-auto").addEventListener("click", () => controlScan("restart"));
 $("cancel-auto").addEventListener("click", () => {
-  canceled = true;
-  say("Scan canceled.");
+  if (gridPhase === "running" || gridPhase === "paused") {
+    controlScan("cancel");
+  } else {
+    canceled = true;
+    say("Calibration canceled.");
+  }
 });
 
 let regional;
