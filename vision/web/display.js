@@ -15,6 +15,7 @@ function paint() {
   const scale = window.devicePixelRatio || 1;
   const width = Math.round(canvas.clientWidth * scale);
   const height = Math.round(canvas.clientHeight * scale);
+  const screen = [window.screen.width, window.screen.height].map(side => Math.round(side * scale));
   if (command && lastDimensions
       && (lastDimensions[0] !== width || lastDimensions[1] !== height)) {
     socket.close();
@@ -80,7 +81,7 @@ function paint() {
   requestAnimationFrame(function () {
     requestAnimationFrame(function () {
       if (version === paintVersion && !document.hidden && fullscreen() && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({type:"acknowledge", id:id, dimensions:[width, height]}));
+        socket.send(JSON.stringify({type:"acknowledge", id:id, dimensions:[width, height], screen:screen}));
       }
     });
   });

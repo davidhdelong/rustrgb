@@ -28,7 +28,7 @@ use crate::{
     color::{Color, Regional},
     config::{Config, MAX_CONFIG_BYTES},
     diagnostics::{Log, ResourcesMonitor},
-    display::{DisplaySession, secret_matches},
+    display::{DisplayGeometry, DisplaySession, secret_matches},
     flicker::Meter,
     marker::{MeasurementSettings, Session, Target},
     profile::{CaptureIdentity, MAX_PROFILE_BYTES, Profile, Store},
@@ -436,9 +436,13 @@ async fn pair_display(State(state): State<AppState>) -> Response {
 }
 
 async fn display_status(State(state): State<AppState>) -> Json<Value> {
-    Json(
-        serde_json::json!({"paired": state.display.paired(), "dimensions": state.display.dimensions()}),
-    )
+    let geometry = state.display.dimensions();
+    Json(serde_json::json!({
+        "paired": state.display.paired(),
+        "dimensions": geometry.map(|value| value.canvas),
+        "screen_dimensions": geometry.map(|value| value.screen),
+        "fills_screen": geometry.map(DisplayGeometry::fills_screen),
+    }))
 }
 
 async fn display_socket(State(state): State<AppState>, socket: WebSocketUpgrade) -> Response {
@@ -451,8 +455,14 @@ async fn display_socket(State(state): State<AppState>, socket: WebSocketUpgrade)
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum DisplayMessage {
-    Pair { code: String },
-    Acknowledge { id: u32, dimensions: [u32; 2] },
+    Pair {
+        code: String,
+    },
+    Acknowledge {
+        id: u32,
+        dimensions: [u32; 2],
+        screen: [u32; 2],
+    },
 }
 
 async fn follow_display(state: AppState, mut socket: WebSocket) {
@@ -465,20 +475,34 @@ async fn follow_display(state: AppState, mut socket: WebSocket) {
         return;
     };
     let Some(generation) = state.display.claim(&code, Instant::now()) else {
-        let _ = socket
-            .send(Message::Text(r#"{"type":"invalid_code"}"#.into()))
-            .await;
+        send_display_message(
+            &mut socket,
+            Message::Text(r#"{"type":"invalid_code"}"#.into()),
+        )
+        .await;
         return;
     };
-    let result = socket
-        .send(Message::Text(r#"{"type":"paired"}"#.into()))
-        .await;
-    if result.is_ok() {
+    if send_display_message(&mut socket, Message::Text(r#"{"type":"paired"}"#.into())).await {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
+        let mut last_pong = Instant::now();
+        let mut ping_id = 0u64;
+        let mut expected_pong = None;
         let mut interval = tokio::time::interval(Duration::from_millis(60));
         let mut displayed = None;
         let mut initialized = false;
         while !state.shutdown.load(Ordering::Relaxed) && state.display.current(generation) {
             tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_pong.elapsed() >= Duration::from_secs(6) {
+                        break;
+                    }
+                    ping_id = ping_id.wrapping_add(1);
+                    let packet = ping_id.to_be_bytes();
+                    if !send_display_message(&mut socket, Message::Ping(packet.to_vec().into())).await {
+                        break;
+                    }
+                    expected_pong = Some(packet);
+                }
                 _ = interval.tick() => {
                     let command = state.calibration.command(Instant::now());
                     let id = command.map(|command| command.id);
@@ -486,10 +510,7 @@ async fn follow_display(state: AppState, mut socket: WebSocket) {
                         continue;
                     }
                     let data = serde_json::json!({"type":"pattern", "command": command});
-                    if !matches!(
-                        tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Text(data.to_string().into()))).await,
-                        Ok(Ok(()))
-                    ) {
+                    if !send_display_message(&mut socket, Message::Text(data.to_string().into())).await {
                         break;
                     }
                     initialized = true;
@@ -498,13 +519,19 @@ async fn follow_display(state: AppState, mut socket: WebSocket) {
                 message = socket.recv() => {
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            if let Ok(DisplayMessage::Acknowledge { id, dimensions }) =
+                            if let Ok(DisplayMessage::Acknowledge { id, dimensions, screen }) =
                                 serde_json::from_str(&text)
                                 && displayed == Some(id)
                             {
-                                state.display.acknowledge(generation, dimensions, || {
+                                state.display.acknowledge(generation, id, DisplayGeometry { canvas: dimensions, screen }, || {
                                     state.calibration.acknowledge(id, Instant::now());
                                 });
+                            }
+                        }
+                        Some(Ok(Message::Pong(payload))) => {
+                            if expected_pong.is_some_and(|packet| packet.as_slice() == payload.as_ref()) {
+                                last_pong = Instant::now();
+                                expected_pong = None;
                             }
                         }
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -517,6 +544,13 @@ async fn follow_display(state: AppState, mut socket: WebSocket) {
     state
         .display
         .disconnect(generation, || state.calibration.cancel());
+}
+
+async fn send_display_message(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), socket.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn response_headers(request: axum::extract::Request, next: Next) -> Response {

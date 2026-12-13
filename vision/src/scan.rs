@@ -227,6 +227,13 @@ fn advance(
     if !display.paired() {
         return Err("calibration display disconnected");
     }
+    if let Some((id, _)) = state.outstanding
+        && display
+            .pattern_geometry(id)
+            .is_some_and(|geometry| !geometry.fills_screen())
+    {
+        return Err("the browser viewport does not fill the reported screen");
+    }
     if !snapshots.read().live {
         return Err("camera stopped providing live frames");
     }

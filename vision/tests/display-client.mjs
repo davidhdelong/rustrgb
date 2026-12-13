@@ -1,6 +1,8 @@
 // Run with Node.js 22+ and a compiled Vision binary.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createConnection } from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,12 +84,19 @@ try {
     await display.read(value => value.command?.id === command.id);
     const resultPath = `/pattern/${command.id}/result`;
     display.connection.send(JSON.stringify({
-      type:"acknowledge", id:command.id + 1, dimensions:[1920,1080],
+      type:"acknowledge", id:command.id + 1, dimensions:[1920,1080], screen:[1920,1080],
     }));
     await sleep(240);
     assert.equal((await admin(resultPath, "GET")).status, 202);
     display.connection.send(JSON.stringify({
-      type:"acknowledge", id:command.id, dimensions:[1920,1080],
+      type:"acknowledge", id:command.id, dimensions:[1920,990], screen:[1920,1080],
+    }));
+    await sleep(240);
+    assert.equal((await admin(resultPath, "GET")).status, 202);
+    const geometry = await (await admin("/display/status", "GET")).json();
+    assert.equal(geometry.fills_screen, false);
+    display.connection.send(JSON.stringify({
+      type:"acknowledge", id:command.id, dimensions:[1920,1080], screen:[1920,1080],
     }));
     assert.equal((await admin(resultPath, "GET")).status, 202);
     for (let retry = 0; retry < 100; retry++) {
@@ -106,9 +115,10 @@ try {
   assert.ok(result.observation.strength > 0);
   const status = await admin("/display/status", "GET");
   assert.deepEqual((await status.json()).dimensions, [1920,1080]);
+  let newestId = markerId;
   for (const target of [{kind:"boundary"}, {kind:"checkerboard"}, {kind:"ramp"},
     {kind:"gray_code", vertical:true, bit:7, inverse:false}]) {
-    await measure(target);
+    [newestId] = await measure(target);
   }
   assert.equal((await admin("/pattern", "DELETE")).status, 204);
   await display.read(value => value.type === "pattern" && value.command === null);
@@ -119,12 +129,25 @@ try {
     return response.json();
   };
   const scanStatus = async () => (await admin("/scan", "GET")).json();
+  assert.equal((await control("start", [3,3])).phase, "running");
+  const short = await display.read(value => value.command?.target.kind === "black" && value.command.id > newestId);
+  display.connection.send(JSON.stringify({
+    type:"acknowledge", id:short.command.id, dimensions:[1920,960], screen:[1920,1080],
+  }));
+  let shortScan;
+  for (let retry = 0; retry < 20; retry++) {
+    shortScan = await scanStatus();
+    if (shortScan.phase === "failed") break;
+    await sleep(40);
+  }
+  assert.equal(shortScan.phase, "failed");
+  assert.match(shortScan.error, /viewport/);
   const measuredMarkers = new Set();
   const acknowledge = event => {
     const message = JSON.parse(event.data);
     if (message.command?.target.kind === "marker") measuredMarkers.add(message.command.id);
     if (message.command) display.connection.send(JSON.stringify({
-      type:"acknowledge", id:message.command.id, dimensions:[1920,1080],
+      type:"acknowledge", id:message.command.id, dimensions:[1920,1080], screen:[1920,1080],
     }));
   };
   display.connection.addEventListener("message", acknowledge);
@@ -220,10 +243,46 @@ try {
     await sleep(20);
   }
   assert.equal((await admin(`/pattern/${pending.id}/result`, "GET")).status, 422);
+  const replacement = await (await admin("/display/pair", "POST")).json();
+  const address = new URL(url);
+  const silent = createConnection({host:address.hostname, port:Number(address.port)});
+  try {
+    silent.write([
+      `GET ${address.pathname} HTTP/1.1`, `Host: ${address.host}`, "Upgrade: websocket",
+      "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+      "Sec-WebSocket-Version: 13", "", "",
+    ].join("\r\n"));
+    let response = Buffer.alloc(0);
+    for await (const chunk of silent.iterator({destroyOnReturn:false})) {
+      response = Buffer.concat([response, chunk]);
+      if (response.includes("\r\n\r\n")) break;
+    }
+    assert.match(response.toString(), /^HTTP\/1\.1 101 /);
+    const payload = Buffer.from(JSON.stringify({type:"pair",code:replacement.code}));
+    const mask = randomBytes(4);
+    assert.ok(payload.length < 126);
+    for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+    silent.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, payload]));
+    silent.resume();
+    let wasPaired = false;
+    let stale = false;
+    for (let retry = 0; retry < 100; retry++) {
+      const status = await (await admin("/display/status", "GET")).json();
+      if (!status.paired && wasPaired) {
+        stale = true;
+        break;
+      }
+      wasPaired ||= status.paired;
+      await sleep(90);
+    }
+    assert.ok(stale, "silent WebSocket remained paired past the heartbeat timeout");
+  } finally {
+    silent.destroy();
+  }
   const video = await fetch(base + "/calibration/calibration.mp4");
   assert.equal(video.headers.get("content-type"), "video/mp4");
   assert.equal(Buffer.from(await video.arrayBuffer()).subarray(4, 8).toString(), "ftyp");
-  console.log("Paired display, rejected replay and stale acknowledgments, captured simulated markers and test patterns");
+  console.log("Verified display pairing, viewport rejection, heartbeat expiry, and simulated calibration scans");
 } finally {
   display?.connection.close();
   service.kill("SIGTERM");

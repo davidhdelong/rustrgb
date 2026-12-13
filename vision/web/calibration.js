@@ -274,13 +274,14 @@ async function configureMeasurement() {
 
 async function reportDisplayGeometry() {
   const response = await request("/api/v1/calibration/display/status");
-  const {dimensions} = await response.json();
+  const {dimensions, fills_screen} = await response.json();
   if (!dimensions) return "";
   const [width, height] = dimensions;
   const expected = 16 / 9;
   const warning = Math.abs(width / height / expected - 1) > .03
     ? " Aspect ratio differs from the target TV’s 16:9 format." : "";
-  return `Rendered at ${width} × ${height} browser pixels.${warning}`;
+  const coverage = fills_screen === false ? " The viewport does not fill the reported screen." : "";
+  return `Rendered at ${width} × ${height} browser pixels.${warning}${coverage}`;
 }
 
 $("show-diagnostic").addEventListener("click", async () => {
@@ -342,6 +343,8 @@ async function observe(target) {
     const response = await request(`${patternPath}/${command.id}/result`);
     if (response.status === 200) return {id:command.id, observation:(await response.json()).observation};
   }
+  const display = await (await request("/api/v1/calibration/display/status")).json();
+  if (display.fills_screen === false) throw new Error("The browser viewport does not fill the screen. Close browser overlays and enter fullscreen again.");
   throw new Error("No fresh camera frame. Check that the TV display is paired and fullscreen.");
 }
 

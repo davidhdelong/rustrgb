@@ -13,7 +13,29 @@ struct State {
     generation: u64,
     pending: Option<(String, Instant)>,
     paired: bool,
-    dimensions: Option<[u32; 2]>,
+    dimensions: Option<(u32, DisplayGeometry)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DisplayGeometry {
+    pub canvas: [u32; 2],
+    pub screen: [u32; 2],
+}
+
+impl DisplayGeometry {
+    fn valid(self) -> bool {
+        self.canvas
+            .into_iter()
+            .chain(self.screen)
+            .all(|side| (100..=16384).contains(&side))
+    }
+
+    pub fn fills_screen(self) -> bool {
+        self.canvas
+            .into_iter()
+            .zip(self.screen)
+            .all(|(canvas, screen)| canvas.abs_diff(screen) <= (screen / 50).max(4))
+    }
 }
 
 impl DisplaySession {
@@ -50,20 +72,36 @@ impl DisplaySession {
         state.paired && state.generation == generation
     }
 
-    pub fn dimensions(&self) -> Option<[u32; 2]> {
-        self.0.lock().unwrap().dimensions
+    pub fn dimensions(&self) -> Option<DisplayGeometry> {
+        self.0
+            .lock()
+            .unwrap()
+            .dimensions
+            .map(|(_, geometry)| geometry)
     }
 
-    pub fn acknowledge(&self, generation: u64, dimensions: [u32; 2], record: impl FnOnce()) {
+    pub fn pattern_geometry(&self, id: u32) -> Option<DisplayGeometry> {
+        self.0
+            .lock()
+            .unwrap()
+            .dimensions
+            .filter(|(pattern, _)| *pattern == id)
+            .map(|(_, geometry)| geometry)
+    }
+
+    pub fn acknowledge(
+        &self,
+        generation: u64,
+        id: u32,
+        geometry: DisplayGeometry,
+        record: impl FnOnce(),
+    ) {
         let mut state = self.0.lock().unwrap();
-        if state.paired
-            && state.generation == generation
-            && dimensions
-                .into_iter()
-                .all(|side| (100..=16384).contains(&side))
-        {
-            state.dimensions = Some(dimensions);
-            record();
+        if state.paired && state.generation == generation && geometry.valid() {
+            state.dimensions = Some((id, geometry));
+            if geometry.fills_screen() {
+                record();
+            }
         }
     }
 
@@ -84,4 +122,40 @@ pub fn secret_matches(expected: &str, candidate: &str) -> bool {
             .zip(candidate.bytes())
             .fold(0, |diff, (a, b)| diff | (a ^ b))
             == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_reports_small_rounding_differences_and_ignores_a_short_viewport_ack() {
+        let session = DisplaySession::default();
+        let now = Instant::now();
+        let code = session.offer(now).unwrap();
+        let generation = session.claim(&code, now).unwrap();
+        session.acknowledge(
+            generation,
+            1,
+            DisplayGeometry {
+                canvas: [1920, 1000],
+                screen: [1920, 1080],
+            },
+            || panic!("short viewport accepted"),
+        );
+        assert!(!session.dimensions().unwrap().fills_screen());
+
+        let mut recorded = false;
+        session.acknowledge(
+            generation,
+            1,
+            DisplayGeometry {
+                canvas: [1919, 1079],
+                screen: [1920, 1080],
+            },
+            || recorded = true,
+        );
+        assert!(recorded);
+        assert!(session.dimensions().unwrap().fills_screen());
+    }
 }
