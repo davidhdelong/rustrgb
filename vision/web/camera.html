@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Camera · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/camera.js" defer></script>
+</head>
+<body>
+  <header><h1>Camera</h1><nav><a href="/">Dashboard and preview</a><a href="/calibration">Calibration</a></nav></header>
+  <main>
+    <div class="controls">
+      <label>V4L2 device <select id="devices"></select></label>
+      <button id="refresh">Find cameras</button>
+      <button id="read" disabled>Read capabilities</button>
+    </div>
+    <p id="state" role="status"></p>
+    <div class="panels">
+      <section><h2>Capture modes</h2><p id="mode"></p><p id="identity"></p><div id="formats"></div></section>
+      <section><h2>Camera controls</h2><p id="edit-state"></p><div id="controls"></div></section>
+    </div>
+    <section>
+      <h2>Exposure flicker test</h2>
+      <p>Show a steady mid-gray picture. Set exposure using the camera controls, label the setting, and measure. Repeat to compare exposure settings on the same picture.</p>
+      <div class="controls">
+        <label>Exposure in microseconds <input id="flicker-exposure" type="number" min="100" max="1000000" step="1" placeholder="Optional"></label>
+        <button id="flicker-start">Measure for 3 seconds</button>
+      </div>
+      <p id="flicker-state" role="status"></p>
+      <ul id="flicker-results"></ul>
+      <p id="flicker-choice"></p>
+    </section>
+  </main>
+</body>
+</html>

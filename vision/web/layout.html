@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LED layout · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/layout.js" defer></script>
+</head>
+<body>
+  <header><h1>LED layout</h1><nav><a href="/">Dashboard</a><a href="/calibration">Calibration</a></nav></header>
+  <main>
+    <div class="panels">
+      <section>
+        <h2>Physical strip</h2>
+        <p>Select a numbered LED, or click a position in the screen diagram.</p>
+        <canvas id="diagram" class="color-preview" width="720" height="405" aria-label="Physical LED arrangement and selected zone"></canvas>
+        <div class="controls">
+          <label>LED index <input id="led" type="number" min="0" value="0"></label>
+          <button id="add">Duplicate LED after selection</button>
+          <button id="remove">Remove selected LED</button>
+          <button id="reset">Reset draft</button>
+          <button id="download">Download layout</button>
+        </div>
+        <form id="zone">
+          <label><input id="enabled" type="checkbox"> Enabled</label>
+          <label>Placement <select id="placement"><option value="edge">Screen edge</option><option value="area">Custom area</option></select></label>
+          <div class="color-fields" id="edge">
+            <label>Edge <select id="side"><option value="top">Top</option><option value="right">Right</option><option value="bottom">Bottom</option><option value="left">Left</option></select></label>
+            <label>Start <input id="start" type="number" min="0" max="1" step="any"></label>
+            <label>End <input id="end" type="number" min="0" max="1" step="any"></label>
+          </div>
+          <div class="color-fields" id="area" hidden>
+            <label>X <input id="x" type="number" min="0" max="1" step="any"></label>
+            <label>Y <input id="y" type="number" min="0" max="1" step="any"></label>
+            <label>Width <input id="width" type="number" min="0" max="1" step="any"></label>
+            <label>Height <input id="height" type="number" min="0" max="1" step="any"></label>
+          </div>
+          <button>Save zone to draft</button>
+        </form>
+      </section>
+      <section>
+        <h2>Active camera samples</h2>
+        <p>Points show the running layout. Download the draft for startup configuration.</p>
+        <canvas id="camera-overlay" class="color-preview" width="640" height="480" aria-label="Camera pixels sampled by the selected LED"></canvas>
+        <p id="coverage"></p>
+      </section>
+    </div>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

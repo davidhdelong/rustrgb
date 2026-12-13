@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Diagnostics · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/diagnostics.js" defer></script>
+</head>
+<body>
+  <header><h1>Diagnostics</h1><nav><a href="/">Dashboard</a><a href="/camera">Camera capabilities</a></nav></header>
+  <main>
+    <div class="controls"><button id="refresh">Refresh report</button><button id="download" disabled>Download report</button></div>
+    <p id="status" role="status">Loading…</p>
+    <div class="panels">
+      <section><h2>Runtime</h2><dl id="metrics"></dl></section>
+      <section><h2>Recent events</h2><ul id="events"></ul></section>
+    </div>
+  </main>
+</body>
+</html>

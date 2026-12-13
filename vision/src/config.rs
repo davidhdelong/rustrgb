@@ -1,0 +1,252 @@
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Read},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    bars::Settings as BarSettings,
+    calibration::{Mesh, Point},
+    color::Color,
+    diagnostics::Level,
+    fallback::{LossPolicy, ShutdownPolicy},
+    output::CONTROLLER_MAX_LEDS,
+    sampling::{Method, Zone, perimeter},
+    scenario::{Faults, Scenario},
+    synthetic::Effects,
+    temporal::{Filter, Timing},
+};
+
+pub const MAX_CONFIG_BYTES: usize = 1 << 20;
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub camera: Camera,
+    pub counts: [usize; 4],
+    pub start_index: usize,
+    pub clockwise: bool,
+    pub led_layout: Option<Vec<Zone>>,
+    pub sampling_depths: [f32; 2],
+    pub sampling_density: [usize; 2],
+    pub sampling_method: Method,
+    pub output_enabled: bool,
+    pub destination: Option<SocketAddr>,
+    pub output_fps: u16,
+    pub camera_timeout_ms: u64,
+    pub reconnect_ms: u64,
+    pub on_camera_loss: LossPolicy,
+    pub on_shutdown: ShutdownPolicy,
+    pub log_level: Level,
+    pub web_port: u16,
+    pub web_bind: IpAddr,
+    pub color: Color,
+    pub color_profiles: BTreeMap<String, Color>,
+    pub timing: Timing,
+    pub black_bars: BarSettings,
+    pub calibration_profile: Option<PathBuf>,
+    pub profile_directory: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Camera {
+    Synthetic {
+        size: [u32; 2],
+        fps: u16,
+        #[serde(default)]
+        effects: Effects,
+        #[serde(default)]
+        faults: Faults,
+    },
+    File {
+        path: PathBuf,
+        size: [u32; 2],
+        fps: u16,
+    },
+    #[cfg(target_os = "linux")]
+    V4l2 {
+        device: PathBuf,
+        size: [u32; 2],
+        fps: u16,
+        encoding: PixelFormat,
+        #[serde(default)]
+        grid: Option<[usize; 2]>,
+        #[serde(default)]
+        observations: Option<Vec<Option<Point>>>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PixelFormat {
+    Mjpeg,
+    Yuyv,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            camera: Camera::Synthetic {
+                size: [640, 480],
+                fps: 60,
+                effects: Effects::default(),
+                faults: Faults::default(),
+            },
+            counts: [86, 49, 86, 49],
+            start_index: 0,
+            clockwise: true,
+            led_layout: None,
+            sampling_depths: [0.02, 0.06],
+            sampling_density: [8, 4],
+            sampling_method: Method::Mean,
+            output_enabled: false,
+            destination: None,
+            output_fps: 60,
+            camera_timeout_ms: 250,
+            reconnect_ms: 1000,
+            on_camera_loss: LossPolicy::Release,
+            on_shutdown: ShutdownPolicy::Release,
+            log_level: Level::Info,
+            web_port: 8080,
+            web_bind: Ipv4Addr::UNSPECIFIED.into(),
+            color: Color::default(),
+            color_profiles: BTreeMap::new(),
+            timing: Timing::default(),
+            black_bars: BarSettings::default(),
+            calibration_profile: None,
+            profile_directory: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take((MAX_CONFIG_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "configuration exceeds 1 MiB",
+            ));
+        }
+        Self::from_json(&bytes)
+    }
+
+    pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
+        let mut config: Self = serde_json::from_slice(bytes)?;
+        // Version zero denotes the same field names before the schema version was required.
+        if config.version == 0 {
+            config.version = 1;
+        }
+        config
+            .validate()
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != 1 {
+            return Err("unsupported configuration version");
+        }
+        if !(1..=120).contains(&self.output_fps)
+            || !(50..=5000).contains(&self.camera_timeout_ms)
+            || !(25..=60_000).contains(&self.reconnect_ms)
+            || (self.output_enabled
+                && self
+                    .destination
+                    .is_none_or(|addr| addr.port() == 0 || addr.ip().is_unspecified()))
+        {
+            return Err("invalid camera timeouts or UDP output configuration");
+        }
+        if !(0.0..self.sampling_depths[1]).contains(&self.sampling_depths[0])
+            || !(0.0..=0.5).contains(&self.sampling_depths[1])
+            || !self
+                .sampling_density
+                .into_iter()
+                .all(|n| (1..=32).contains(&n))
+        {
+            return Err("invalid sampling configuration");
+        }
+        let count = if let Some(zones) = &self.led_layout {
+            if zones.is_empty() || zones.len() > 1000 || zones.iter().any(|zone| !zone.is_valid()) {
+                return Err("invalid custom LED layout");
+            }
+            zones.len()
+        } else {
+            perimeter(self.counts, self.start_index, self.clockwise)?.len()
+        };
+        if self.output_enabled && count > CONTROLLER_MAX_LEDS {
+            return Err("layout exceeds the RustRGB firmware LED limit");
+        }
+        self.on_camera_loss.validate()?;
+        self.color.validate()?;
+        self.black_bars.validate()?;
+        Filter::new(self.timing, 0)?;
+        if self.color_profiles.len() > 14 {
+            return Err("too many custom color profiles");
+        }
+        for (name, color) in &self.color_profiles {
+            if name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+                return Err("invalid color profile name");
+            }
+            color.validate()?;
+        }
+        let (size, fps) = match &self.camera {
+            Camera::Synthetic {
+                size,
+                fps,
+                effects,
+                faults,
+            } => {
+                effects.validate()?;
+                Scenario::new(Instant::now(), faults.clone())?;
+                (*size, *fps)
+            }
+            Camera::File { size, fps, path } => {
+                if path.as_os_str().is_empty() {
+                    return Err("replay file path is required");
+                }
+                (*size, *fps)
+            }
+            #[cfg(target_os = "linux")]
+            Camera::V4l2 {
+                device,
+                size,
+                fps,
+                grid,
+                observations,
+                ..
+            } => {
+                if !device.starts_with("/dev") {
+                    return Err("camera device must be under /dev");
+                }
+                match (grid, observations) {
+                    (Some(grid), Some(observations)) => {
+                        if !grid.iter().all(|n| (2..=129).contains(n)) {
+                            return Err("invalid inline calibration grid");
+                        }
+                        Mesh::new(grid[0], grid[1], *size, observations, 0.05)?;
+                    }
+                    (None, None) => {}
+                    _ => return Err("provide both inline calibration fields"),
+                }
+                (*size, *fps)
+            }
+        };
+        if !size.into_iter().all(|side| (2..=4096).contains(&side)) || !(1..=120).contains(&fps) {
+            return Err("invalid capture dimensions or frame rate");
+        }
+        Ok(())
+    }
+}

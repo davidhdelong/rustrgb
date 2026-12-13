@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Color · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/color.js" defer></script>
+</head>
+<body>
+  <header><h1>Color settings</h1><nav><a href="/">Dashboard</a><a href="/calibration">Regional calibration</a></nav></header>
+  <main>
+    <div class="panels">
+      <section><h2>Camera sample</h2><canvas id="before" class="color-preview" width="600" height="335" aria-label="LED sampling before color correction"></canvas></section>
+      <section><h2>LED output</h2><canvas id="after" class="color-preview" width="600" height="335" aria-label="LED output after color correction and smoothing"></canvas></section>
+    </div>
+    <form id="settings">
+      <div class="controls">
+        <label>Profile <select id="profile"><option value="">Current settings</option></select></label>
+        <button type="submit">Apply color settings</button>
+        <button id="download" type="button">Download settings</button>
+      </div>
+      <div class="color-fields" id="global"></div>
+      <details>
+        <summary>Response curves and color matrix</summary>
+        <div class="color-fields" id="advanced"></div>
+      </details>
+      <p id="regional"></p>
+      <button type="button" id="toggle-region">Disable regional correction</button>
+    </form>
+    <p role="status" id="status">Loading color settings…</p>
+  </main>
+</body>
+</html>

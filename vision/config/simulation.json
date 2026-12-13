@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "camera": { "backend": "synthetic", "size": [640, 480], "fps": 60 },
+  "counts": [86, 49, 86, 49],
+  "start_index": 0,
+  "clockwise": true,
+  "output_enabled": false,
+  "destination": null,
+  "output_fps": 60,
+  "camera_timeout_ms": 250,
+  "reconnect_ms": 1000,
+  "web_port": 8080,
+  "profile_directory": "vision-profiles",
+  "color": {
+    "output_transfer": "linear",
+    "brightness": 0.8,
+    "near_black": 0.003,
+    "highlight_knee": 0.7,
+    "highlight_compression": 1.2
+  },
+  "timing": {
+    "attack_ms": 25,
+    "decay_ms": 45,
+    "screen_off_ms": 800,
+    "suppress_flashes": false
+  }
+}

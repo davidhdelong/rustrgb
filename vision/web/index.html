@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header><h1>RustRGB Vision</h1><nav aria-label="Main"><a href="/camera">Camera</a><a href="/color">Color</a><a href="/diagnostics">Diagnostics</a><a href="/settings">Settings</a><a href="/layout">LED layout</a><a href="/calibration">Calibration</a><a href="/patterns" target="_blank" rel="noopener">Calibration patterns</a></nav></header>
+  <main>
+    <section aria-label="Controller status">
+      <p id="state" role="status">Connecting…</p>
+      <dl class="stats">
+        <div><dt>Capture FPS</dt><dd id="fps">—</dd></div>
+        <div><dt>Processing FPS</dt><dd id="processing-rate">—</dd></div>
+        <div><dt>Output FPS</dt><dd id="out-rate">—</dd></div>
+        <div><dt>Processing</dt><dd id="latency">—</dd></div>
+        <div><dt>Skipped frames</dt><dd id="skipped">—</dd></div>
+        <div><dt>Reconnects</dt><dd id="reconnects">—</dd></div>
+        <div><dt>Network errors</dt><dd id="network-errors">—</dd></div>
+        <div><dt>CPU</dt><dd id="cpu">—</dd></div>
+        <div><dt>Resident memory</dt><dd id="rss">—</dd></div>
+      </dl>
+    </section>
+    <div class="panels">
+      <section id="camera">
+        <h2>Camera preview</h2>
+        <p id="mode"></p>
+        <div class="preview"><img id="preview" hidden alt="Latest image from the active camera"></div>
+      </section>
+      <section id="leds">
+        <h2>LED layout</h2>
+        <p id="destination"></p>
+        <canvas id="strip" width="768" height="432" aria-label="Live LED output arranged around the screen"></canvas>
+        <p id="coverage"></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

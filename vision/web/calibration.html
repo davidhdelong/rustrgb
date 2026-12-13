@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Camera calibration · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/calibration.js" defer></script>
+</head>
+<body>
+  <header><h1>Camera calibration</h1><nav><a href="/">Dashboard</a><a href="/patterns" target="_blank" rel="noopener">TV patterns</a></nav></header>
+  <main>
+    <p id="mode" role="status">Reading camera mode…</p>
+    <p>Show a boundary or grid marker on the TV. Freeze a camera frame, select the corresponding grid point, then click its location in the camera image.</p>
+    <p>Center the camera above the TV and tilt it until all four edges are visible. Leave hidden points unset.</p>
+    <div class="controls">
+      <label>Profile name <input id="name" maxlength="80" value="TV calibration"></label>
+      <label>Grid <select id="grid">
+        <option value="2x2">Four corners</option>
+        <option value="17x11" selected>17 × 11</option>
+        <option value="33x21">33 × 21</option>
+      </select></label>
+      <label>Point <input id="point" type="number" min="1" max="187" value="1"></label>
+      <button id="freeze">Freeze camera frame</button>
+      <button id="clear">Clear point</button>
+    </div>
+    <div class="controls">
+      <button id="auto">Find grid points automatically</button>
+      <button id="cancel-auto" disabled>Stop scan</button>
+      <p>On the TV pattern page, turn on Follow calibration and enter fullscreen.</p>
+    </div>
+    <canvas class="pattern-display" id="frame" width="640" height="480" aria-label="Frozen camera preview with calibration points"></canvas>
+    <div class="controls">
+      <button id="review">Validate coverage</button>
+      <button id="export" disabled>Download profile</button>
+      <label>Import profile <input id="import" type="file" accept=".json,application/json"></label>
+    </div>
+    <div class="controls" id="storage" hidden>
+      <button id="store" disabled>Save to Vision</button>
+      <label>Saved profile <select id="saved"></select></label>
+      <button id="load" disabled>Load for editing</button>
+      <button id="activate" disabled>Activate saved profile</button>
+    </div>
+    <p id="status" role="status"></p>
+    <section aria-labelledby="regional-title">
+      <h2 id="regional-title">Regional color calibration</h2>
+      <p>Validate the geometry first. Lock exposure and white balance, then leave the TV pattern page following calibration.</p>
+      <div class="controls">
+        <button id="measure-color" disabled>Measure color patches</button>
+        <button id="apply-regional" disabled>Apply regional correction</button>
+        <button id="export-color" disabled>Download color settings</button>
+      </div>
+      <canvas id="regional-map" class="pattern-display" width="560" height="240" hidden aria-label="Regional color calibration confidence map"></canvas>
+      <p id="color-status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

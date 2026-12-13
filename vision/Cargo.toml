@@ -1,0 +1,22 @@
+[package]
+name = "rustrgb-vision"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+futures-util = { version = "0.3.34", default-features = false }
+getrandom = "0.4.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+signal-hook = "0.4.6"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "time", "net"] }
+zune-jpeg = "0.5.15"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-video = "0.1.1"
+nix = { version = "0.26.4", default-features = false, features = ["fs", "poll", "time"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }

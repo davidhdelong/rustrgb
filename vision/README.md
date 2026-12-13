@@ -1,0 +1,134 @@
+# RustRGB Vision
+
+RustRGB Vision is a headless Linux service that maps a USB camera image to the physical LEDs around a television. It runs on the CPU and serves its control pages directly from the Rust executable.
+
+## Develop and simulate
+
+Use stable Rust with Cargo and the host C linker. On Ubuntu, install the `build-essential` package when preparing a development host. `v4l-utils` and `usbutils` are useful for hardware inspection later. Application builds use Rust libraries for V4L2 access and JPEG decoding.
+
+From the repository root:
+
+```sh
+cargo build --locked --release --manifest-path vision/Cargo.toml
+cargo test --locked --manifest-path vision/Cargo.toml
+cargo clippy --locked --manifest-path vision/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path vision/Cargo.toml --check
+vision/target/release/rustrgb-vision --config vision/config/simulation.json
+```
+
+Open `http://SERVER_LAN_IP:8080/`. By request, Vision listens on all IPv4 interfaces with no sign-in. Use it on the trusted LAN. Browser mutations check the request origin when present. Set `web_bind` to a particular local address if you need to choose an interface, or to `127.0.0.1` for development on one computer. Vision requires no external cloud service.
+
+The simulation config leaves UDP output disabled. The dashboard shows camera and LED previews and frame counters. The Camera page lists V4L2 devices, USB identity and stable paths where available, supported capture modes, and controls. Choose the active device and capture mode in the application configuration. Scalar controls for the configured device can be adjusted from the Camera page. The calibration editor can validate, save and activate geometry when `profile_directory` is set. In the TV browser, open `/patterns`, turn on **Follow calibration**, and enter fullscreen. In the editor, use **Find grid points automatically**, review the result and correct missed points by freezing a new camera frame and placing points manually. You can also download patterns as PNGs and place points manually when the TV cannot open the webpage.
+
+After geometry validation, the Calibration page can also measure black, color and grayscale patches on a 7 × 5 grid. Apply the result during the current run or export the `color.regional` settings block for startup configuration. The Color page compares pre-correction samples with LED output and can temporarily disable or restore the regional correction. Browser changes apply to the current run. Download settings and copy them into the configuration to keep them across restarts. Keep the camera exposure and white balance fixed for the measurement.
+
+To exercise recovery in simulation, add a `faults` object to the synthetic camera configuration. For example, `"faults": {"drop_every": 8, "outages": [{"start_ms": 2000, "duration_ms": 500}]}` drops every eighth frame and disconnects once for 500 ms. The outage schedule is measured from startup and survives reconnection.
+
+For prerecorded input, use the `file` camera backend with a local path, the exact frame dimensions and a playback rate. Vision accepts a standalone JPEG or a raw stream of concatenated JPEG frames and loops at EOF. Frames must all use the configured dimensions. Keep output disabled when replaying files during development.
+
+```json
+{
+  "version": 1,
+  "camera": { "backend": "file", "path": "vision/tests/fixtures/solid.jpg", "size": [8, 8], "fps": 30 },
+  "web_bind": "127.0.0.1",
+  "output_enabled": false
+}
+```
+
+## How frames move through Vision
+
+The worker reads a synthetic or V4L2 source, decodes to linear-light RGB, and samples the calibrated screen at a small number of precomputed camera coordinates per LED. It then applies color correction, time-based filtering and PWM encoding. The renderer uses the firmware's existing RGB1 framing. The ESP32 performs RGBW extraction, applies its brightness and limits current. Vision's default output transfer is linear, preserving that pipeline.
+
+The LED layout editor shows the selected LED's actual camera sample pixels and allows edits to physical ordering, edge extents, custom screen areas and disabled LEDs. Download the draft and merge its `led_layout` array into the configuration to use it on startup. The array order is the controller's physical strip order. Configure `sampling_depths`, `sampling_density` and `sampling_method` to adjust edge sampling.
+
+The mesh stores observations on a normalized TV grid as camera-pixel coordinates. Two affine triangles per grid cell interpolate between observed points. Missing, inverted and excessively compressed triangles cannot contribute samples. LED regions are counted and ordered around physical edges, and sampling weights represent equal areas in normalized screen coordinates. Optional black-bar detection uses its own sparse calibrated grid and rebuilds LED offsets only when an acquired crop changes.
+
+Set `on_camera_loss.mode` to `release`, `hold` or `fade`. Hold and fade also take `duration_ms` between 50 and 2000. Vision marks capture offline and clears its live preview immediately. For hold or fade, it sends the cached output briefly before returning control to the ESP32 and reopening the camera. Set `on_shutdown` to `release` to send a stop packet, or to `controller_timeout` to let the ESP32's normal timeout take effect.
+
+The dashboard reads the latest completed snapshot through server-sent events. Preview generation is rate-limited and UI clients do not own camera or UDP buffers. Calibration uses a display acknowledgment, a timed settling period and a fresh full-resolution frame. The marker detector compares that frame against a black baseline. Optical calibration estimates screen and camera response and requires hardware validation. It does not replace colorimeter measurements or recover video metadata from the light emitted by the TV.
+
+## Back up and validate configuration
+
+Use **Settings** to download the startup configuration. The same page validates an imported JSON file and exports a normalized copy. Validate the copy locally to also check the selected calibration before replacing the startup file.
+
+```sh
+vision/target/release/rustrgb-vision --check-config /path/to/config.json
+```
+
+The check exits without starting capture, binding HTTP, or connecting UDP. Save a copy of the profile directory separately to back up saved calibrations and the selected profile.
+
+## Prepare for future installation
+
+Run these commands only when deployment is authorized. Build the release on the target or with a compatible x86-64 Linux toolchain and verify it on a development host first.
+
+```sh
+cargo build --release --locked --manifest-path vision/Cargo.toml
+sudo vision/deploy/install.sh vision/target/release/rustrgb-vision
+```
+
+The installer creates the dedicated `rustrgb-vision` system account and copies the executable, service file and initial configuration. Existing configuration and profiles survive upgrades. The installer does not reload, start or enable the service.
+
+1. Edit `/etc/rustrgb-vision/config.json`. Prefer the camera's stable path under `/dev/v4l/by-id/`. Select an advertised size, format and rate. Leave output disabled during camera and calibration checks.
+2. Confirm that the camera node is readable and writable by the `video` group. The unit adds this group and permits V4L2 character devices while restricting other device access. Check a custom udev rule if the node is assigned to another group. Keep the physical device namespace available to the service. [systemd execution environment](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+3. On networks that filter traffic, allow inbound TCP 8080 from your trusted LAN clients and outbound UDP only to your configured controller address and port. Verify that the router does not forward the dashboard outside the LAN.
+4. Reload and start once for commissioning. Enable the service at boot only after the hardware checklist passes.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start rustrgb-vision.service
+journalctl -u rustrgb-vision.service -f
+```
+
+For an upgrade, back up `/etc/rustrgb-vision/` and `/var/lib/rustrgb-vision/`, run the installer with the new executable, reload systemd and restart the service. The installer keeps the previous executable and unit as `.previous` files. For rollback, stop the service, restore both corresponding files and the configuration backup if its schema changed, then run `systemctl daemon-reload` and start the service again.
+
+To remove the executable and unit, first run `sudo systemctl disable --now rustrgb-vision.service`, then run `sudo vision/deploy/uninstall.sh`. Configuration, the service account and saved profiles remain available for reinstallation.
+
+## Read-only API and diagnostics
+
+- `GET /healthz` reports whether the HTTP service is available.
+- `GET /readyz` returns 503 until the camera has produced a valid frame.
+- `GET /api/v1/mode` reports configured capture mode, store availability and the active profile.
+- `GET /api/v1/cameras` lists Linux capture devices, and `GET /api/v1/cameras/{index}/capabilities` reports formats, frame intervals, and controls for `/dev/video{index}`.
+- `GET /api/v1/status` returns current counters, preview revision, crop and per-LED output.
+- `GET /api/v1/events` serves the latest status as server-sent events.
+- `GET /api/v1/preview.bmp` returns the latest reduced preview, or 503 while capture is unavailable.
+
+- `GET /api/v1/resources` reports resident memory and process CPU as a percentage of one core, summed over Vision's threads.
+- `GET /api/v1/diagnostics` returns a downloadable snapshot with mode, frame counters, resource use, layout coverage and recent events.
+
+Set `log_level` to `info`, `warn`, or `error` to control the in-memory diagnostic log. It retains up to 128 entries and combines repeated reports within a short interval. The Diagnostics page exports those events and current counters as JSON.
+
+The calibration UI uses `/api/v1/calibration/validate` for coverage and profile validation, `/api/v1/calibration/pattern` for pattern exchange, and `/api/v1/calibration/profiles` to store and activate profiles. Requests use JSON. The pattern result endpoint returns 202 until settling and fresh camera capture complete. Profile files include the device path, pixel format and image dimensions, and can be exported or backed up independently.
+
+If preview is unavailable, verify the selected V4L2 node and use `v4l2-ctl --list-formats-ext -d DEVICE` to compare the requested and advertised modes. If discovery works but capture repeatedly times out, check USB link speed, cable, exposure and capture format before increasing the timeout. If a subset of LEDs lacks coverage, verify visibility and pixel density in its calibrated zones.
+
+For future physical checks, see [HARDWARE_TEST_PLAN.md](HARDWARE_TEST_PLAN.md).
+
+## Processing benchmark
+
+```sh
+cargo run --release --locked --manifest-path vision/Cargo.toml --example benchmark_sampling
+```
+
+The release benchmark used an Intel Core i5-1245U on x86-64 Linux, a predecoded synthetic gradient, precomputed sampling offsets, 50 warmup frames and 500 timed frames per case. The times include calibrated black-bar detection, mean sampling, default color processing, temporal filtering and RGB1 encoding. Camera capture, decoding, preview generation, HTTP and UDP are outside the timed path. Values are microseconds per frame.
+
+| Resolution | LEDs | Median | P95 | P99 |
+| --- | ---: | ---: | ---: | ---: |
+| 640 × 480 | 100 | 9.85 | 12.41 | 14.30 |
+| 640 × 480 | 270 | 20.50 | 26.68 | 37.54 |
+| 640 × 480 | 500 | 34.12 | 38.59 | 47.36 |
+| 640 × 480 | 1000 | 64.09 | 76.07 | 89.66 |
+| 1280 × 800 | 100 | 9.86 | 10.87 | 12.64 |
+| 1280 × 800 | 270 | 21.68 | 24.76 | 30.47 |
+| 1280 × 800 | 500 | 61.43 | 99.92 | 127.92 |
+| 1280 × 800 | 1000 | 76.17 | 86.98 | 94.90 |
+| 1920 × 1080 | 100 | 9.64 | 11.93 | 17.37 |
+| 1920 × 1080 | 270 | 23.14 | 27.02 | 37.57 |
+| 1920 × 1080 | 500 | 43.79 | 48.69 | 68.23 |
+| 1920 × 1080 | 1000 | 78.61 | 91.81 | 107.05 |
+| 1920 × 1200 | 100 | 9.25 | 12.31 | 15.58 |
+| 1920 × 1200 | 270 | 23.26 | 31.86 | 44.58 |
+| 1920 × 1200 | 500 | 44.00 | 48.50 | 60.25 |
+| 1920 × 1200 | 1000 | 80.94 | 102.05 | 156.51 |
+
+End-to-end latency requires the physical hardware procedure in [HARDWARE_TEST_PLAN.md](HARDWARE_TEST_PLAN.md).

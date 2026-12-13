@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Calibration patterns · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/patterns.js" defer></script>
+</head>
+<body>
+  <header><h1>Calibration patterns</h1><a href="/">Dashboard</a></header>
+  <main>
+    <div class="controls">
+      <label>Pattern <select id="pattern">
+        <option value="black">Black</option><option value="white">White</option>
+        <option value="checker">Checkerboard</option><option value="marker">Grid marker</option>
+        <option value="boundary">Screen boundary</option>
+        <option value="horizontal">Horizontal lines</option><option value="vertical">Vertical lines</option>
+        <option value="ramp">Grayscale ramp</option>
+        <option value="red">Red</option><option value="green">Green</option><option value="blue">Blue</option>
+        <option value="cyan">Cyan</option><option value="magenta">Magenta</option><option value="yellow">Yellow</option>
+      </select></label>
+      <label>Level <input id="level" type="range" min="0" max="100" value="100"></label>
+      <label>Marker <input id="marker" type="number" min="1" max="187" value="1"></label>
+      <label><input id="follow" type="checkbox"> Follow calibration</label>
+      <button id="fullscreen">Fullscreen</button><button id="save">Download PNG</button>
+    </div>
+    <canvas class="pattern-display" id="screen" width="1920" height="1080" aria-label="Current calibration pattern"></canvas>
+  </main>
+</body>
+</html>

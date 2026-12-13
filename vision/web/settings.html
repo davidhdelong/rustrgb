@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Settings · RustRGB Vision</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/settings.js" defer></script>
+</head>
+<body>
+  <header><h1>Settings</h1><nav><a href="/">Dashboard</a><a href="/camera">Camera</a><a href="/diagnostics">Diagnostics</a></nav></header>
+  <main>
+    <div class="panels">
+      <section>
+        <h2>Startup configuration</h2>
+        <dl id="settings"></dl>
+        <button id="backup" disabled>Download backup</button>
+      </section>
+      <section>
+        <h2>Restore from a file</h2>
+        <p>Check a JSON file and download an updated copy. Applying it requires replacing the startup file and restarting Vision.</p>
+        <label>Configuration <input id="file" type="file" accept=".json,application/json"></label>
+        <button id="validated" disabled>Download validated copy</button>
+        <p id="status" role="status"></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
