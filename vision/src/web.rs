@@ -558,6 +558,10 @@ fn camera_routes() -> Router<AppState> {
         )
         .route("/api/v1/camera/lock-color", post(lock_camera_color))
         .route(
+            "/api/v1/cameras/{index}/capture-config",
+            post(camera_capture_config).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/v1/camera/controls/{id}",
             post(write_camera_control).layer(DefaultBodyLimit::max(1024)),
         )
@@ -585,6 +589,64 @@ async fn camera_capabilities(Path(index): Path<u32>) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "camera is unavailable or cannot be queried",
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureSelection {
+    size: [u32; 2],
+    fps: u16,
+    encoding: crate::config::PixelFormat,
+}
+
+#[cfg(target_os = "linux")]
+async fn camera_capture_config(
+    State(state): State<AppState>,
+    Path(index): Path<u32>,
+    Json(selection): Json<CaptureSelection>,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::{Error, ErrorKind};
+        let node = std::path::PathBuf::from(format!("/dev/video{index}"));
+        let camera = crate::capabilities::discover()?
+            .into_iter()
+            .find(|camera| camera.device == node)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "camera is no longer available"))?;
+        let device = configured_camera(&state)
+            .filter(|active| active == &node || camera.stable_paths.contains(active))
+            .or_else(|| camera.stable_paths.first().cloned())
+            .unwrap_or_else(|| node.clone());
+        let mut config = Config::from_json(&serde_json::to_vec(&state.startup_config)?)?;
+        let calibration_changed =
+            config.select_capture(device, selection.size, selection.fps, selection.encoding);
+        config
+            .validate()
+            .map_err(|message| Error::new(ErrorKind::InvalidInput, message))?;
+        crate::capabilities::validate_capture_mode(
+            &node,
+            selection.size,
+            selection.fps,
+            selection.encoding,
+        )?;
+        Ok::<_, Error>(serde_json::json!({
+            "config": config,
+            "calibration_changed": calibration_changed,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(config)) => Json(config).into_response(),
+        Ok(Err(error)) => pattern_error(
+            match error.kind() {
+                std::io::ErrorKind::InvalidInput => StatusCode::UNPROCESSABLE_ENTITY,
+                std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            },
+            &error.to_string(),
+        ),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

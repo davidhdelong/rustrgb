@@ -17,7 +17,22 @@
     </div>
     <p id="state" role="status"></p>
     <div class="panels">
-      <section><h2>Capture modes</h2><p id="mode"></p><p id="identity"></p><div id="formats"></div></section>
+      <section>
+        <h2>Capture modes</h2><p id="mode"></p><p id="identity"></p><div id="formats"></div>
+        <form id="capture-config" hidden>
+          <div class="controls">
+            <label>Format <select id="capture-format" required></select></label>
+            <label>Width <input id="capture-width" type="number" min="2" max="4096" list="capture-widths" required></label>
+            <label>Height <input id="capture-height" type="number" min="2" max="4096" list="capture-heights" required></label>
+            <label>FPS <input id="capture-fps" type="number" min="1" max="120" list="capture-rates" required></label>
+          </div>
+          <datalist id="capture-widths"></datalist>
+          <datalist id="capture-heights"></datalist>
+          <datalist id="capture-rates"></datalist>
+          <button>Validate and download configuration</button>
+        </form>
+        <p id="capture-status" role="status"></p>
+      </section>
       <section><h2>Camera controls</h2><p id="edit-state"></p><div id="controls"></div></section>
     </div>
     <section>

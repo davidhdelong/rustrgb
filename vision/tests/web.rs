@@ -84,6 +84,19 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
                 .await
                 .unwrap();
             assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let missing_capture = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/cameras/4294967295/capture-config")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"encoding":"mjpeg","size":[640,480],"fps":60}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing_capture.status(), StatusCode::NOT_FOUND);
             let lock_without_camera = app
                 .clone()
                 .oneshot(

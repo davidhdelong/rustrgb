@@ -84,7 +84,7 @@ pub enum Camera {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PixelFormat {
     Mjpeg,
@@ -153,6 +153,41 @@ impl Config {
             .validate()
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         Ok(config)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn select_capture(
+        &mut self,
+        device: PathBuf,
+        size: [u32; 2],
+        fps: u16,
+        encoding: PixelFormat,
+    ) -> bool {
+        if let Camera::V4l2 {
+            device: current_device,
+            size: current_size,
+            fps: current_fps,
+            encoding: current_encoding,
+            ..
+        } = &mut self.camera
+            && *current_device == device
+            && *current_size == size
+            && *current_encoding == encoding
+        {
+            *current_fps = fps;
+            return false;
+        }
+        self.camera = Camera::V4l2 {
+            device,
+            size,
+            fps,
+            encoding,
+            grid: None,
+            observations: None,
+        };
+        self.calibration_profile = None;
+        self.output_enabled = false;
+        true
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -248,5 +283,37 @@ impl Config {
             return Err("invalid capture dimensions or frame rate");
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_preserves_calibration_for_rate_changes_only() {
+        let device = PathBuf::from("/dev/video1");
+        let mut config = Config::default();
+        assert!(config.select_capture(device.clone(), [640, 480], 60, PixelFormat::Mjpeg));
+        config.calibration_profile = Some("calibration.json".into());
+        config.output_enabled = true;
+
+        assert!(!config.select_capture(device.clone(), [640, 480], 30, PixelFormat::Mjpeg));
+        assert!(config.output_enabled);
+        assert!(config.calibration_profile.is_some());
+        assert!(matches!(config.camera, Camera::V4l2 { fps: 30, .. }));
+
+        assert!(config.select_capture(device, [1280, 800], 30, PixelFormat::Mjpeg));
+        assert!(!config.output_enabled);
+        assert!(config.calibration_profile.is_none());
+        assert!(matches!(
+            config.camera,
+            Camera::V4l2 {
+                grid: None,
+                observations: None,
+                ..
+            }
+        ));
+        config.validate().unwrap();
     }
 }

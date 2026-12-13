@@ -270,6 +270,90 @@ pub fn capabilities(path: &Path) -> io::Result<CameraCapabilities> {
     })
 }
 
+pub fn validate_capture_mode(
+    path: &Path,
+    size: [u32; 2],
+    fps: u16,
+    encoding: crate::config::PixelFormat,
+) -> io::Result<()> {
+    let dev = Device::open(path)?;
+    let fourcc = match encoding {
+        crate::config::PixelFormat::Mjpeg => FourCc::Mjpeg,
+        crate::config::PixelFormat::Yuyv => FourCc::Yuyv,
+    };
+    let invalid = || {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "camera does not advertise this mode",
+        )
+    };
+    if !dev
+        .formats(BufferType::VideoCapture)
+        .take(32)
+        .any(|format| format.is_ok_and(|format| format.pixel_format() == fourcc))
+    {
+        return Err(invalid());
+    }
+    let [w, h] = size;
+    let mut supported = false;
+    for area in dev.sizes(fourcc).take(128) {
+        let area = area?;
+        if let Some(mode) = area.try_ref::<FrmSizeDiscrete>() {
+            supported = [mode.width(), mode.height()] == size;
+        } else if let Some(mode) = area.try_ref::<FrmSizeStepwise>() {
+            supported = on_step(
+                w.into(),
+                mode.min_width().into(),
+                mode.max_width().into(),
+                mode.step_width().into(),
+            ) && on_step(
+                h.into(),
+                mode.min_height().into(),
+                mode.max_height().into(),
+                mode.step_height().into(),
+            );
+        }
+        if supported {
+            break;
+        }
+    }
+    if supported {
+        for interval in dev.intervals(fourcc, w, h).take(64) {
+            if supports_rate(parse_interval(&interval?), fps) {
+                return Ok(());
+            }
+        }
+    }
+    Err(invalid())
+}
+
+fn supports_rate(interval: Interval, fps: u16) -> bool {
+    if fps == 0 {
+        return false;
+    }
+    let fps = i128::from(fps);
+    let rational = |[num, den]: [u32; 2]| (i128::from(num), i128::from(den));
+    match interval {
+        Interval::Discrete { seconds } => {
+            let (num, den) = rational(seconds);
+            den != 0 && num * fps == den
+        }
+        Interval::Range { min, max, step } => {
+            let (min_num, min_den) = rational(min);
+            let (max_num, max_den) = rational(max);
+            let (step_num, step_den) = rational(step);
+            let offset = min_den - min_num * fps;
+            min_den != 0
+                && max_den != 0
+                && offset >= 0
+                && max_den <= max_num * fps
+                && (step_num == 0
+                    || (step_den != 0 && (offset * step_den) % (min_den * fps * step_num) == 0))
+        }
+        Interval::DriverReported { .. } => false,
+    }
+}
+
 fn parse_interval(interval: &FrmIvalEnum) -> Interval {
     let pair = |value: Fract| [value.numerator(), value.denominator()];
     if let Some(value) = interval.try_ref::<Fract>() {
@@ -517,6 +601,36 @@ fn lock_color_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_rate_requires_an_advertised_interval() {
+        assert!(supports_rate(Interval::Discrete { seconds: [2, 120] }, 60));
+        assert!(!supports_rate(
+            Interval::Discrete {
+                seconds: [1001, 30000]
+            },
+            30
+        ));
+        let range = || Interval::Range {
+            min: [1, 120],
+            max: [1, 30],
+            step: [1, 120],
+        };
+        assert!(supports_rate(range(), 120));
+        assert!(supports_rate(range(), 60));
+        assert!(supports_rate(range(), 30));
+        assert!(!supports_rate(range(), 90));
+        assert!(!supports_rate(range(), 20));
+        assert!(!supports_rate(range(), 0));
+        assert!(supports_rate(
+            Interval::Range {
+                min: [1, 120],
+                max: [1, 30],
+                step: [0, 1],
+            },
+            90
+        ));
+    }
 
     #[test]
     fn color_lock_copies_automatic_values_into_manual_controls() {

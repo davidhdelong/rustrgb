@@ -4,6 +4,8 @@ let mode;
 let epoch = 0;
 let canLockColor = false;
 let lockingColor = false;
+let captureFormats = [];
+const captureForm = $("capture-config");
 const activePath = () => mode?.capture?.device;
 
 async function request(path, options) {
@@ -41,6 +43,80 @@ function showFormat(format) {
   details.append(list);
   return details;
 }
+
+function fillSuggestions(id, values) {
+  $(id).replaceChildren(...Array.from(new Set(values), value => new Option(String(value), String(value))));
+}
+
+function suggestRates() {
+  const format = captureFormats.find(format => format.fourcc === $("capture-format").value);
+  const width = $("capture-width").valueAsNumber;
+  const height = $("capture-height").valueAsNumber;
+  const size = format?.sizes.find(mode => mode.kind === "discrete"
+    && mode.size[0] === width && mode.size[1] === height);
+  const rates = size?.intervals.filter(interval => interval.kind === "discrete")
+    .map(({seconds: [num, den]}) => den / num)
+    .filter(fps => Number.isInteger(fps) && fps > 0 && fps <= 120) || [];
+  fillSuggestions("capture-rates", rates);
+  return rates;
+}
+
+function suggestSizes(setDefaults) {
+  const format = captureFormats.find(format => format.fourcc === $("capture-format").value);
+  const sizes = format?.sizes.filter(mode => mode.kind === "discrete") || [];
+  fillSuggestions("capture-widths", sizes.map(mode => mode.size[0]));
+  fillSuggestions("capture-heights", sizes.map(mode => mode.size[1]));
+  if (setDefaults) {
+    const size = sizes.find(mode => mode.size[0] === 1920 && mode.size[1] === 1200) || sizes[0];
+    $("capture-width").value = size?.size[0] ?? "";
+    $("capture-height").value = size?.size[1] ?? "";
+  }
+  const rates = suggestRates();
+  if (setDefaults) {
+    const preferred = [60, 30, 50, 90, 120].find(rate => rates.includes(rate));
+    $("capture-fps").value = preferred ?? rates[0] ?? 60;
+  }
+}
+
+$("capture-format").addEventListener("change", () => suggestSizes(true));
+$("capture-width").addEventListener("input", suggestRates);
+$("capture-height").addEventListener("input", suggestRates);
+captureForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const device = devices[Number($("devices").value)];
+  const index = device?.device.match(/\/dev\/video(\d+)$/)?.[1];
+  if (!index) return;
+  const ticket = epoch;
+  const button = captureForm.querySelector("button");
+  button.disabled = true;
+  $("capture-status").textContent = "Checking the advertised capture mode…";
+  try {
+    const response = await request(`/api/v1/cameras/${index}/capture-config`, {
+      method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({
+        encoding: $("capture-format").value === "MJPG" ? "mjpeg" : "yuyv",
+        size: [$("capture-width").valueAsNumber, $("capture-height").valueAsNumber],
+        fps: $("capture-fps").valueAsNumber,
+      }),
+    });
+    const result = await response.json();
+    if (ticket !== epoch) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(result.config, null, 2) + "\n"], {type:"application/json"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "vision-capture-config.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    $("capture-status").textContent = result.calibration_changed
+      ? "Downloaded preview configuration with UDP disabled. Use the new file at startup and calibrate this mode before enabling output."
+      : "Downloaded configuration. Use the new file at startup.";
+  } catch (error) {
+    if (ticket === epoch) $("capture-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function controlField(control, writable) {
   const form = document.createElement("form");
@@ -95,6 +171,8 @@ async function read() {
   const device = devices[Number($("devices").value)];
   if (!device) return;
   const ticket = ++epoch;
+  captureForm.hidden = true;
+  $("capture-status").textContent = "";
   $("lock-color").disabled = true;
   canLockColor = false;
   const index = device.device.match(/\/dev\/video(\d+)$/)?.[1];
@@ -111,6 +189,20 @@ async function read() {
     $("identity").textContent = [device.vendor_id && device.product_id && `USB ${device.vendor_id}:${device.product_id}`,
       device.serial, ...device.stable_paths].filter(Boolean).join(" · ");
     $("formats").replaceChildren(...info.formats.map(showFormat));
+    captureFormats = info.formats.filter(format => ["MJPG", "YUYV"].includes(format.fourcc));
+    $("capture-format").replaceChildren(...captureFormats.map(format => new Option(format.fourcc, format.fourcc)));
+    if (captureFormats.length) {
+      captureForm.hidden = false;
+      const encoding = mode.capture.encoding === "mjpeg" ? "MJPG" : "YUYV";
+      if (selected && captureFormats.some(format => format.fourcc === encoding)) {
+        $("capture-format").value = encoding;
+        [$("capture-width").value, $("capture-height").value] = mode.capture.size;
+        $("capture-fps").value = mode.requested_fps;
+        suggestSizes(false);
+      } else {
+        suggestSizes(true);
+      }
+    }
     $("edit-state").textContent = selected ? "Controls for the configured camera" : "Select this camera in Vision configuration to edit its controls.";
     $("controls").replaceChildren(...info.controls.map(control => controlField(control, selected && control.editable)));
     $("state").textContent = "";
@@ -121,6 +213,7 @@ async function read() {
 
 async function refresh() {
   ++epoch;
+  captureForm.hidden = true;
   $("read").disabled = true;
   $("lock-color").disabled = true;
   canLockColor = false;
@@ -144,6 +237,8 @@ async function refresh() {
 
 $("devices").addEventListener("change", () => {
   ++epoch;
+  captureForm.hidden = true;
+  $("capture-status").textContent = "";
   canLockColor = false;
   $("lock-color").disabled = true;
   $("controls").replaceChildren();
