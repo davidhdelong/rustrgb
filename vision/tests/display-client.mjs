@@ -112,6 +112,16 @@ try {
   }
   assert.equal((await admin("/pattern", "DELETE")).status, 204);
   await display.read(value => value.type === "pattern" && value.command === null);
+  const disconnected = await admin("/pattern", "POST", {kind:"black"});
+  const pending = await disconnected.json();
+  await display.read(value => value.command?.id === pending.id);
+  display.connection.close();
+  for (let retry = 0; retry < 50; retry++) {
+    const response = await admin("/display/status", "GET");
+    if (!(await response.json()).paired) break;
+    await sleep(20);
+  }
+  assert.equal((await admin(`/pattern/${pending.id}/result`, "GET")).status, 422);
   const video = await fetch(base + "/calibration/calibration.mp4");
   assert.equal(video.headers.get("content-type"), "video/mp4");
   assert.equal(Buffer.from(await video.arrayBuffer()).subarray(4, 8).toString(), "ftyp");

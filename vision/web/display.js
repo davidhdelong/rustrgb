@@ -5,6 +5,7 @@ const context = canvas.getContext("2d", {alpha: false});
 let socket;
 let command;
 let paintVersion = 0;
+let lastDimensions;
 
 function fullscreen() {
   return document.fullscreenElement || document.webkitFullscreenElement;
@@ -14,6 +15,12 @@ function paint() {
   const scale = window.devicePixelRatio || 1;
   const width = Math.round(canvas.clientWidth * scale);
   const height = Math.round(canvas.clientHeight * scale);
+  if (command && lastDimensions
+      && (lastDimensions[0] !== width || lastDimensions[1] !== height)) {
+    socket.close();
+    command = null;
+  }
+  lastDimensions = [width, height];
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -34,10 +41,18 @@ function paint() {
     }
   }
   if (target && target.kind === "boundary") {
-    context.strokeStyle = "#fff";
-    for (const margin of [.012, .044]) {
-      context.lineWidth = Math.round(.008 * Math.min(width, height));
-      context.strokeRect(margin * width, margin * height, (1 - 2 * margin) * width, (1 - 2 * margin) * height);
+    context.fillStyle = "#fff";
+    for (const inset of [.008, .04]) {
+      const x = inset * width;
+      const y = inset * height;
+      const w = (1 - 2 * inset) * width;
+      const h = (1 - 2 * inset) * height;
+      const dx = .008 * width;
+      const dy = .008 * height;
+      context.fillRect(x, y, w, dy);
+      context.fillRect(x, y + h - dy, w, dy);
+      context.fillRect(x, y + dy, dx, h - 2 * dy);
+      context.fillRect(x + w - dx, y + dy, dx, h - 2 * dy);
     }
   }
   if (target && target.kind === "ramp") {

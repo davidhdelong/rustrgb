@@ -67,11 +67,12 @@ impl DisplaySession {
         }
     }
 
-    pub fn disconnect(&self, generation: u64) {
+    pub fn disconnect(&self, generation: u64, invalidate: impl FnOnce()) {
         let mut state = self.0.lock().unwrap();
-        if state.generation == generation {
+        if state.paired && state.generation == generation {
             state.paired = false;
             state.dimensions = None;
+            invalidate();
         }
     }
 }

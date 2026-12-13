@@ -65,6 +65,26 @@ pub struct PatternValidation {
     pub spatial_correlation: f64,
     pub matched: bool,
     pub edges: Option<[Option<f64>; 4]>,
+    pub boundary: Option<[BoundaryEdge; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryStatus {
+    Visible,
+    OuterClipped,
+    LocalObstruction,
+    WeakSignal,
+    InsufficientCoverage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BoundaryEdge {
+    pub status: BoundaryStatus,
+    pub outer_visible: usize,
+    pub inner_visible: usize,
+    pub sampled: usize,
+    pub expected: usize,
 }
 
 #[derive(Clone)]
@@ -244,12 +264,15 @@ impl Session {
         };
         let mut pairs = Vec::new();
         let mut edges = None;
+        let mut boundary = None;
         if matches!(target, Target::Boundary) {
-            edges = Some(std::array::from_fn(|side| {
+            let mut correlations = [None; 4];
+            boundary = Some(std::array::from_fn(|side| {
                 let mut side_pairs = Vec::new();
-                for step in 1..40 {
+                let mut probes = Vec::new();
+                for step in 3..38 {
                     let along = step as f32 / 40.0;
-                    for inset in [0.012, 0.024, 0.044, 0.065] {
+                    let observed = [0.012, 0.024, 0.044, 0.065].map(|inset| {
                         let point = match side {
                             0 => Point { x: along, y: inset },
                             1 => Point {
@@ -262,12 +285,16 @@ impl Session {
                             },
                             _ => Point { x: inset, y: along },
                         };
-                        side_pairs.extend(observe(point));
-                    }
+                        observe(point)
+                    });
+                    side_pairs.extend(observed.into_iter().flatten());
+                    probes.push(observed.map(|sample| sample.map(|(_, actual)| actual)));
                 }
                 pairs.extend(&side_pairs);
-                spatial_correlation(&side_pairs)
+                correlations[side] = spatial_correlation(&side_pairs);
+                classify_boundary(&probes)
             }));
+            edges = Some(correlations);
         } else {
             for y in 0..37 {
                 for x in 0..67 {
@@ -286,11 +313,18 @@ impl Session {
                     .into_iter()
                     .all(|edge| edge.is_some_and(|r| r >= 0.50))
             });
+        let matched = matched
+            && boundary.as_ref().is_none_or(|edges| {
+                edges
+                    .iter()
+                    .all(|edge| edge.status == BoundaryStatus::Visible)
+            });
         Ok(Some(PatternValidation {
             samples: pairs.len(),
             spatial_correlation,
             matched,
             edges,
+            boundary,
         }))
     }
 
@@ -452,6 +486,57 @@ fn render_target(target: Target) -> Pattern {
     }
 }
 
+fn classify_boundary(probes: &[[Option<f64>; 4]]) -> BoundaryEdge {
+    const MIN_CONTRAST: f64 = 12.0;
+    let mut sampled = 0;
+    let mut outer_visible = 0;
+    let mut inner_visible = 0;
+    let mut missing_streak = 0;
+    let mut longest_gap = 0;
+    for probe in probes {
+        let [
+            Some(outer),
+            Some(outer_reference),
+            Some(inner),
+            Some(inner_reference),
+        ] = *probe
+        else {
+            missing_streak = 0;
+            continue;
+        };
+        sampled += 1;
+        let outer = outer - outer_reference >= MIN_CONTRAST;
+        let inner = inner - inner_reference >= MIN_CONTRAST;
+        outer_visible += usize::from(outer);
+        inner_visible += usize::from(inner);
+        if outer && inner {
+            missing_streak = 0;
+        } else {
+            missing_streak += 1;
+            longest_gap = longest_gap.max(missing_streak);
+        }
+    }
+    let status = if sampled * 4 < probes.len() * 3 {
+        BoundaryStatus::InsufficientCoverage
+    } else if outer_visible * 4 < sampled && inner_visible * 5 >= sampled * 4 {
+        BoundaryStatus::OuterClipped
+    } else if outer_visible * 4 < sampled && inner_visible * 4 < sampled {
+        BoundaryStatus::WeakSignal
+    } else if longest_gap >= 3 || outer_visible * 5 < sampled * 4 || inner_visible * 5 < sampled * 4
+    {
+        BoundaryStatus::LocalObstruction
+    } else {
+        BoundaryStatus::Visible
+    };
+    BoundaryEdge {
+        status,
+        outer_visible,
+        inner_visible,
+        sampled,
+        expected: probes.len(),
+    }
+}
+
 fn spatial_correlation(pairs: &[(f64, f64)]) -> Option<f64> {
     if pairs.len() < 24 {
         return None;
@@ -548,6 +633,61 @@ fn locate(base: &Frame, frame: &Frame) -> Result<Observation, &'static str> {
 #[cfg(test)]
 mod tests {
     const SETTLE: Duration = Duration::from_millis(DEFAULT_SETTLING_MS);
+
+    #[test]
+    fn boundary_diagnostics_separate_clipping_obstruction_and_camera_coverage() {
+        let size = [480, 300];
+        let full = [
+            Some(Point { x: 0., y: 0. }),
+            Some(Point { x: 479., y: 0. }),
+            Some(Point { x: 0., y: 299. }),
+            Some(Point { x: 479., y: 299. }),
+        ];
+        let mesh = Mesh::new(2, 2, size, &full, 1.0).unwrap();
+        let partial = Mesh::new(2, 2, size, &[full[0], full[1], None, full[3]], 1.0).unwrap();
+        let frame = |altered| {
+            (0..size[1])
+                .flat_map(|y| {
+                    (0..size[0]).map(move |x| {
+                        let p = Point {
+                            x: x as f32 / 479.0,
+                            y: y as f32 / 299.0,
+                        };
+                        if altered && (p.y < 0.02 || (p.x > 0.93 && (0.3..0.6).contains(&p.y))) {
+                            [0.; 3]
+                        } else {
+                            pattern_color(Pattern::Boundary, p)
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let session = Session::default();
+        let now = Instant::now();
+        let measure = |mesh: &Mesh, altered, now| {
+            let id = session.issue(Target::Boundary, now).unwrap().id;
+            assert!(session.acknowledge(id, now));
+            session.offer(now + SETTLE, size, &frame(altered));
+            session
+                .validate_pattern(id, now + SETTLE, mesh)
+                .unwrap()
+                .unwrap()
+        };
+
+        let visible = measure(&mesh, false, now);
+        assert!(visible.matched);
+        let altered = measure(&mesh, true, now + Duration::from_secs(1));
+        assert!(!altered.matched);
+        let edges = altered.boundary.unwrap();
+        assert_eq!(edges[0].status, BoundaryStatus::OuterClipped);
+        assert_eq!(edges[1].status, BoundaryStatus::LocalObstruction);
+        assert_eq!(edges[2].status, BoundaryStatus::Visible);
+        let missing = measure(&partial, false, now + Duration::from_secs(2));
+        assert_eq!(
+            missing.boundary.unwrap()[3].status,
+            BoundaryStatus::InsufficientCoverage
+        );
+    }
 
     #[test]
     fn camera_validation_distinguishes_checkerboard_from_an_inverted_pattern() {

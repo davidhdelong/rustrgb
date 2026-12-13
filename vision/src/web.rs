@@ -444,7 +444,9 @@ async fn follow_display(state: AppState, mut socket: WebSocket) {
             }
         }
     }
-    state.display.disconnect(generation);
+    state
+        .display
+        .disconnect(generation, || state.calibration.cancel());
 }
 
 async fn response_headers(request: axum::extract::Request, next: Next) -> Response {

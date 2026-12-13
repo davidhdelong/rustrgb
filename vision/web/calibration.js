@@ -307,9 +307,16 @@ $("show-diagnostic").addEventListener("click", async () => {
       method:"POST", headers:{"Content-Type":"application/json"}, body:validated,
     });
     const result = await response.json();
-    const issues = result.edges?.flatMap((edge, index) => edge === null || edge < .5
-      ? [["top", "right", "bottom", "left"][index]] : []);
-    const edges = issues?.length ? ` Check the ${issues.join(", ")} edge for clipping or obstruction.` : "";
+    const edgeNames = ["Top", "Right", "Bottom", "Left"];
+    const messages = {
+      outer_clipped: "outer border missing, possible overscan",
+      local_obstruction: "part of a border is missing, check for an overlay or obstruction",
+      weak_signal: "both borders are faint or missing",
+      insufficient_coverage: "camera geometry has gaps along this edge",
+    };
+    const issues = result.boundary?.flatMap((edge, index) => messages[edge.status]
+      ? [`${edgeNames[index]}: ${messages[edge.status]}.`] : []);
+    const edges = issues?.length ? ` ${issues.join(" ")}` : "";
     output.textContent = `${geometry} ${result.matched ? "Camera pattern matched." : "Camera pattern differed."}${edges}`;
   } catch (error) { output.textContent = error.message; }
 });
