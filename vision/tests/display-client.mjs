@@ -192,6 +192,23 @@ try {
     }
   }
   display.connection.removeEventListener("message", countGray);
+  const patchIds = new Set();
+  const countPatches = event => {
+    const command = JSON.parse(event.data).command;
+    if (command?.target.kind === "patch") patchIds.add(command.id);
+  };
+  display.connection.addEventListener("message", countPatches);
+  const colorScan = await admin("/scan", "POST", {action:"start",profile,color:true});
+  assert.equal(colorScan.status, 200, await colorScan.clone().text());
+  for (let retry = 0; retry < 160 && patchIds.size < 10; retry++) await sleep(50);
+  assert.equal(patchIds.size, 10);
+  await sleep(600);
+  const color = await scanStatus();
+  assert.equal(color.phase, "complete", JSON.stringify(color));
+  assert.equal(color.completed, 10);
+  assert.equal(color.color.rejected.length, 0);
+  assert.ok(color.color.result.regions.some(Boolean));
+  display.connection.removeEventListener("message", countPatches);
   display.connection.removeEventListener("message", acknowledge);
   const disconnected = await admin("/pattern", "POST", {kind:"black"});
   const pending = await disconnected.json();

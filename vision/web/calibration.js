@@ -254,7 +254,6 @@ $("pair-display").addEventListener("click", async () => {
 
 const patternPath = "/api/v1/calibration/pattern";
 let scanning = false;
-let canceled = false;
 let gridPhase;
 let scanPoll = false;
 let scanCommandPending = false;
@@ -300,7 +299,7 @@ $("show-diagnostic").addEventListener("click", async () => {
     return false;
   })) return;
   try {
-    const {id} = await observe(target, () => false);
+    const {id} = await observe(target);
     const geometry = await reportDisplayGeometry();
     if (!validated) {
       output.textContent = `${geometry} Validate a geometry profile to compare this pattern with the camera image.`;
@@ -331,20 +330,19 @@ $("clear-diagnostic").addEventListener("click", async () => {
   } catch (error) { $("display-diagnostics").textContent = error.message; }
 });
 
-async function observe(target, abort = () => canceled) {
+async function observe(target) {
   const command = await (await request(patternPath, {
     method: "POST",
     headers: {"Content-Type":"application/json"},
     body: JSON.stringify(target),
   })).json();
   const deadline = performance.now() + 10000;
-  while (!abort() && performance.now() < deadline) {
+  while (performance.now() < deadline) {
     await sleep(150);
-    if (abort()) break;
     const response = await request(`${patternPath}/${command.id}/result`);
     if (response.status === 200) return {id:command.id, observation:(await response.json()).observation};
   }
-  throw new Error(abort() ? "Scan stopped." : "No fresh camera frame. Check that the TV display is paired and fullscreen.");
+  throw new Error("No fresh camera frame. Check that the TV display is paired and fullscreen.");
 }
 
 const scanPath = "/api/v1/calibration/scan";
@@ -359,7 +357,8 @@ function showScan(status) {
   gridPhase = status.phase;
   const active = gridPhase === "running" || gridPhase === "paused";
   const gray = status.gray_code;
-  if (!gray) {
+  const color = status.color;
+  if (!gray && !color) {
     if (!wasActive) invalidate();
     grid = status.grid;
     points = status.observations;
@@ -372,14 +371,28 @@ function showScan(status) {
   $("gray-sweep").disabled = active || !validated;
   for (const id of gridActions) $(id).disabled = active;
   $("measure-color").disabled = active || !validated;
+  if (color) {
+    regional = color.result;
+    $("export-color").disabled = !regional?.regions.some(Boolean);
+    $("apply-regional").disabled = !regional?.regions.some(Boolean);
+    if (regional) drawRegions(regional);
+    const rejected = color.rejected.length
+      ? ` Rejected patches: ${color.rejected.map(rgb => rgb.join("/")).join(", ")}.`
+      : "";
+    $("color-status").textContent = regional
+      ? `${regional.regions.filter(Boolean).length} of ${regional.regions.length} regions fitted.${rejected}`
+      : `${status.completed} of ${status.total} color patterns measured.${rejected}`;
+  }
   $("auto").disabled = active;
   $("pause-auto").disabled = !active;
   $("pause-auto").textContent = gridPhase === "paused" ? "Resume scan" : "Pause scan";
   $("cancel-auto").disabled = !active;
   $("restart-auto").disabled = false;
   if (active) {
-    const unit = gray ? "Gray-code patterns" : "points";
+    const unit = color ? "color patterns" : gray ? "Gray-code patterns" : "points";
     say(`${gridPhase === "paused" ? "Scan paused." : "Scanning."} ${status.completed} of ${status.total} ${unit} measured.`);
+  } else if (gridPhase === "complete" && color) {
+    say("Regional color scan finished.");
   } else if (gridPhase === "complete" && gray) {
     const weak = gray.filter(result => !result.validation.matched);
     const details = weak.map(({target}) =>
@@ -419,14 +432,14 @@ async function followScan() {
   }
 }
 
-async function controlScan(action, profile = null) {
+async function controlScan(action, profile = null, color = false) {
   if (scanCommandPending) return;
   scanCommandPending = true;
   try {
     if (action === "start") await configureMeasurement();
     const response = await request(scanPath, {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify(action === "start" ? {action, ...(profile ? {profile} : {grid})} : {action}),
+      body:JSON.stringify(action === "start" ? {action, ...(profile ? {profile, color} : {grid})} : {action}),
     });
     showScan(await response.json());
     if (gridPhase === "running" || gridPhase === "paused") followScan();
@@ -444,37 +457,9 @@ $("gray-sweep").addEventListener("click", () => {
 $("attach-scan").addEventListener("click", () => { if (capture) followScan(); });
 $("pause-auto").addEventListener("click", () => controlScan(gridPhase === "paused" ? "resume" : "pause"));
 $("restart-auto").addEventListener("click", () => controlScan("restart"));
-$("cancel-auto").addEventListener("click", () => {
-  if (gridPhase === "running" || gridPhase === "paused") {
-    controlScan("cancel");
-  } else {
-    canceled = true;
-    say("Calibration canceled.");
-  }
-});
+$("cancel-auto").addEventListener("click", () => controlScan("cancel"));
 
 let regional;
-const patchPath = "/api/v1/calibration/regional/patch";
-const linearize = value => {
-  const encoded = value / 255;
-  return encoded <= .04045 ? encoded / 12.92 : ((encoded + .055) / 1.055) ** 2.4;
-};
-
-async function capturePatch(rgb, profile) {
-  const command = await (await request(patchPath, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({rgb, profile}),
-  })).json();
-  const deadline = performance.now() + 10000;
-  while (!canceled && performance.now() < deadline) {
-    await sleep(150);
-    if (canceled) break;
-    const response = await request(`${patchPath}/${command.id}`);
-    if (response.status === 200) return response.json();
-  }
-  throw new Error(canceled ? "Color measurement stopped." : "No settled camera frame. Check that the TV display is paired and fullscreen.");
-}
 
 function drawRegions(result) {
   const map = $("regional-map");
@@ -496,48 +481,8 @@ function drawRegions(result) {
   });
 }
 
-$("measure-color").addEventListener("click", async () => {
-  if (scanning || !validated) return;
-  const profile = JSON.parse(validated);
-  scanning = true;
-  canceled = false;
-  const actions = ["auto", "measure-color", "review", "grid", "point", "clear", "import", "freeze"];
-  for (const id of actions) $(id).disabled = true;
-  $("cancel-auto").disabled = false;
-  $("export-color").disabled = true;
-  $("apply-regional").disabled = true;
-  $("color-status").textContent = "Measuring black baseline…";
-  try {
-    await configureMeasurement();
-    const baseline = await capturePatch([0, 0, 0], profile);
-    const patches = [];
-    const patterns = [
-      [188,0,0], [0,188,0], [0,0,188], [188,188,0], [0,188,188],
-      [188,0,188], [188,188,188], [128,128,128], [96,96,96],
-    ];
-    for (const rgb of patterns) {
-      $("color-status").textContent = `Measuring color patch ${patches.length + 1} of ${patterns.length}…`;
-      const {samples} = await capturePatch(rgb, profile);
-      patches.push({expected: rgb.map(linearize), samples});
-    }
-    regional = await (await request("/api/v1/calibration/regional/fit", {
-      method: "POST", headers: {"Content-Type":"application/json"},
-      body: JSON.stringify({grid: baseline.grid, black: baseline.samples, patches}),
-    })).json();
-    const usable = regional.regions.filter(Boolean).length;
-    drawRegions(regional);
-    $("export-color").disabled = !usable;
-    $("apply-regional").disabled = !usable;
-    $("color-status").textContent = `${usable} of ${regional.regions.length} regions fitted. Unmeasurable regions are left unset. Apply the correction for this run or download it for future startup.`;
-  } catch (error) {
-    $("color-status").textContent = error.message;
-  } finally {
-    await request(patternPath, {method:"DELETE"}).catch(() => {});
-    scanning = false;
-    for (const id of actions) $(id).disabled = false;
-    $("measure-color").disabled = !validated;
-    $("cancel-auto").disabled = true;
-  }
+$("measure-color").addEventListener("click", () => {
+  if (!scanning && validated) controlScan("start", JSON.parse(validated), true);
 });
 
 $("export-color").addEventListener("click", () => {
