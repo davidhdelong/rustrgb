@@ -131,7 +131,7 @@ Set `log_level` to `info`, `warn`, or `error` to control the in-memory diagnosti
 
 On Linux, `POST /api/v1/camera/lock-color` measures and locks the active V4L2 camera and returns `exposure_us` and `temperature_kelvin`.
 
-Administrators can use `GET /api/v1/calibration/scan` to read grid progress and observations. Post a command to the same route with `action` set to `start`, `pause`, `resume`, `restart`, or `cancel`. A new scan takes a `grid` of two point counts. The paired display handles acknowledgments independently of the administrator client.
+Administrators can use `GET /api/v1/calibration/scan` to read grid progress and observations. Post a command to the same route with `action` set to `start`, `pause`, `resume`, `restart`, or `cancel`. A new scan takes a `grid` of two point counts. The paired display handles acknowledgments independently of the administrator client. In the calibration editor, validate a geometry profile and select **Run Gray-code sweep** to show all 32 normal and inverted bit planes across both axes. The server records camera correlation for each pattern and reports the unmatched bits. The scan endpoint accepts a validated `profile` in place of `grid` to start this sweep.
 
 The calibration UI uses `/api/v1/calibration/validate` for coverage and profile validation, `/api/v1/calibration/pattern` for pattern exchange, and `/api/v1/calibration/profiles` to store and activate profiles. Requests use JSON. The pattern result endpoint returns 202 until settling and fresh camera capture complete. Profile files include the device path, pixel format and image dimensions, and can be exported or backed up independently.
 

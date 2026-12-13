@@ -35,7 +35,7 @@ use crate::{
     regional::{GRID, Measurements, Sampler},
     runtime::{AdaptiveSampling, CalibrationUpdate, ColorControl, LedIdentification, Snapshots},
     sampling::Zone,
-    scan::{Action as ScanAction, GridScan},
+    scan::{Action as ScanAction, GridScan, Plan as ScanPlan},
 };
 
 #[derive(Clone)]
@@ -173,7 +173,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/calibration/scan",
             get(scan_status)
                 .post(control_scan)
-                .layer(DefaultBodyLimit::max(1024)),
+                .layer(DefaultBodyLimit::max(MAX_PROFILE_BYTES)),
         )
         .route("/api/v1/calibration/display/socket", get(display_socket))
         .route("/api/v1/calibration/display/pair", post(pair_display))
@@ -370,6 +370,7 @@ async fn authorize_calibration(
 struct ScanCommand {
     action: ScanAction,
     grid: Option<[usize; 2]>,
+    profile: Option<Profile>,
 }
 
 async fn scan_status(State(state): State<AppState>) -> Json<crate::scan::Status> {
@@ -377,9 +378,32 @@ async fn scan_status(State(state): State<AppState>) -> Json<crate::scan::Status>
 }
 
 async fn control_scan(State(state): State<AppState>, Json(request): Json<ScanCommand>) -> Response {
+    let plan = match (request.grid, request.profile) {
+        (Some(_), Some(_)) => {
+            return pattern_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "choose a grid scan or a Gray-code sweep",
+            );
+        }
+        (Some(grid), None) => Some(ScanPlan::Grid(grid)),
+        (None, Some(profile)) => {
+            if serde_json::to_value(&profile.capture).ok().as_ref() != state.mode.get("capture") {
+                return pattern_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "profile does not match the running camera mode",
+                );
+            }
+            match tokio::task::spawn_blocking(move || profile.mesh()).await {
+                Ok(Ok(mesh)) => Some(ScanPlan::GrayCode(Arc::new(mesh))),
+                Ok(Err(error)) => return pattern_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        (None, None) => None,
+    };
     match state.scan.control(
         request.action,
-        request.grid,
+        plan,
         state.calibration,
         state.display,
         state.snapshots,

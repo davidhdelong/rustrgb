@@ -12,6 +12,7 @@ function invalidate() {
   $("export").disabled = true;
   $("store").disabled = true;
   $("measure-color").disabled = true;
+  $("gray-sweep").disabled = true;
 }
 
 function resetGrid() {
@@ -123,6 +124,7 @@ $("review").addEventListener("click", async () => {
     $("export").disabled = false;
     $("store").disabled = false;
     $("measure-color").disabled = false;
+    $("gray-sweep").disabled = false;
     say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed.`);
   } catch (error) { say(error.message); }
 });
@@ -356,14 +358,18 @@ function showScan(status) {
   const wasActive = gridPhase === "running" || gridPhase === "paused";
   gridPhase = status.phase;
   const active = gridPhase === "running" || gridPhase === "paused";
-  if (!wasActive) invalidate();
+  const gray = status.gray_code;
+  if (!gray) {
+    if (!wasActive) invalidate();
+    grid = status.grid;
+    points = status.observations;
+    $("grid").value = grid.join("x");
+    $("point").max = points.length;
+    $("point").value = Math.min(points.length, status.completed + 1);
+    render();
+  }
   scanning = active;
-  grid = status.grid;
-  points = status.observations;
-  $("grid").value = grid.join("x");
-  $("point").max = points.length;
-  $("point").value = Math.min(points.length, status.completed + 1);
-  render();
+  $("gray-sweep").disabled = active || !validated;
   for (const id of gridActions) $(id).disabled = active;
   $("measure-color").disabled = active || !validated;
   $("auto").disabled = active;
@@ -372,7 +378,14 @@ function showScan(status) {
   $("cancel-auto").disabled = !active;
   $("restart-auto").disabled = false;
   if (active) {
-    say(`${gridPhase === "paused" ? "Scan paused." : "Scanning."} ${status.completed} of ${points.length} points measured.`);
+    const unit = gray ? "Gray-code patterns" : "points";
+    say(`${gridPhase === "paused" ? "Scan paused." : "Scanning."} ${status.completed} of ${status.total} ${unit} measured.`);
+  } else if (gridPhase === "complete" && gray) {
+    const weak = gray.filter(result => !result.validation.matched);
+    const details = weak.map(({target}) =>
+      `${target.vertical ? "X" : "Y"} bit ${target.bit}${target.inverse ? " inverted" : ""}`);
+    say(`Gray-code sweep finished. ${gray.length - weak.length} of ${gray.length} patterns matched the camera image.`);
+    $("display-diagnostics").textContent = details.length ? `Weak or unmatched: ${details.join(", ")}.` : "";
   } else if (gridPhase === "complete") {
     const missed = points.filter(point => !point).length;
     const outer = points.filter((point, index) => {
@@ -406,14 +419,14 @@ async function followScan() {
   }
 }
 
-async function controlScan(action) {
+async function controlScan(action, profile = null) {
   if (scanCommandPending) return;
   scanCommandPending = true;
   try {
     if (action === "start") await configureMeasurement();
     const response = await request(scanPath, {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify(action === "start" ? {action, grid} : {action}),
+      body:JSON.stringify(action === "start" ? {action, ...(profile ? {profile} : {grid})} : {action}),
     });
     showScan(await response.json());
     if (gridPhase === "running" || gridPhase === "paused") followScan();
@@ -425,6 +438,9 @@ async function controlScan(action) {
 }
 
 $("auto").addEventListener("click", () => { if (!scanning && capture) controlScan("start"); });
+$("gray-sweep").addEventListener("click", () => {
+  if (!scanning && validated) controlScan("start", JSON.parse(validated));
+});
 $("attach-scan").addEventListener("click", () => { if (capture) followScan(); });
 $("pause-auto").addEventListener("click", () => controlScan(gridPhase === "paused" ? "resume" : "pause"));
 $("restart-auto").addEventListener("click", () => controlScan("restart"));

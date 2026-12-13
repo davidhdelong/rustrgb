@@ -146,6 +146,52 @@ try {
   assert.ok(complete.observations.some(point => point !== null));
   assert.equal((await control("restart")).completed, 0);
   assert.equal((await control("cancel")).phase, "canceled");
+  const grayIds = new Set();
+  const countGray = event => {
+    const command = JSON.parse(event.data).command;
+    if (command?.target.kind === "gray_code") grayIds.add(command.id);
+  };
+  display.connection.addEventListener("message", countGray);
+  assert.equal((await admin("/display/measurement", "POST", {settling_ms:100,frames:2})).status, 204);
+  const dimensions = [320,240];
+  const grid = [33,21];
+  const sin = Math.sin(55 * Math.PI / 180);
+  const cos = Math.cos(55 * Math.PI / 180);
+  const focal = dimensions[0] / (200 * Math.PI / 180);
+  const observations = [];
+  for (let y = 0; y < grid[1]; y++) {
+    for (let x = 0; x < grid[0]; x++) {
+      const worldX = (x / (grid[0] - 1) - .5) * 2170;
+      const worldY = 65 + y / (grid[1] - 1) * 1220;
+      const cameraY = worldY * cos - 152.4 * sin;
+      const cameraZ = worldY * sin + 152.4 * cos;
+      const radius = Math.hypot(worldX, cameraY);
+      const scale = focal * Math.atan2(radius, cameraZ) / radius;
+      const point = {x:159.5 + worldX * scale, y:119.5 + cameraY * scale};
+      observations.push(point.x < 0 || point.x > 319 || point.y < 0 || point.y > 239 ? null : point);
+    }
+  }
+  const profile = {
+    version:1, name:"Simulated reference geometry", grid, observations,
+    capture:{backend:"synthetic",device:null,size:dimensions,encoding:"linear_rgb"},
+  };
+  const sweep = await admin("/scan", "POST", {action:"start",profile});
+  assert.equal(sweep.status, 200, await sweep.clone().text());
+  for (let retry = 0; retry < 240 && grayIds.size < 32; retry++) await sleep(50);
+  assert.equal(grayIds.size, 32);
+  await sleep(600);
+  const gray = await scanStatus();
+  assert.equal(gray.phase, "complete");
+  assert.equal(gray.gray_code.length, 32);
+  assert.equal(new Set(gray.gray_code.map(result => result.id)).size, 32);
+  for (const vertical of [false, true]) {
+    for (const inverse of [false, true]) {
+      const coarse = gray.gray_code.find(result => result.target.vertical === vertical
+        && result.target.bit === 7 && result.target.inverse === inverse);
+      assert.ok(coarse?.validation.matched, JSON.stringify(coarse));
+    }
+  }
+  display.connection.removeEventListener("message", countGray);
   display.connection.removeEventListener("message", acknowledge);
   const disconnected = await admin("/pattern", "POST", {kind:"black"});
   const pending = await disconnected.json();

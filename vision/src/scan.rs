@@ -11,9 +11,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    calibration::Point,
+    calibration::{Mesh, Point},
     display::DisplaySession,
-    marker::{Session, Target},
+    marker::{PatternValidation, Session, Target},
     runtime::Snapshots,
 };
 
@@ -36,6 +36,15 @@ pub struct Status {
     completed: usize,
     observations: Vec<Option<Point>>,
     error: Option<&'static str>,
+    gray_code: Option<Vec<GrayResult>>,
+    total: usize,
+}
+
+#[derive(Clone, Serialize)]
+struct GrayResult {
+    id: u32,
+    target: Target,
+    validation: PatternValidation,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -54,7 +63,15 @@ struct State {
     worker_alive: bool,
     outstanding: Option<(u32, Target)>,
     need_baseline: bool,
+    validation_mesh: Option<Arc<Mesh>>,
 }
+
+pub enum Plan {
+    Grid([usize; 2]),
+    GrayCode(Arc<Mesh>),
+}
+
+const GRAY_PATTERNS: usize = 32;
 
 #[derive(Clone, Default)]
 pub struct GridScan(Arc<Mutex<State>>);
@@ -72,7 +89,7 @@ impl GridScan {
     pub fn control(
         &self,
         action: Action,
-        grid: Option<[usize; 2]>,
+        plan: Option<Plan>,
         session: Session,
         display: DisplaySession,
         snapshots: Snapshots,
@@ -87,20 +104,41 @@ impl GridScan {
                 {
                     return Err("a grid scan is already active");
                 }
-                let grid = grid.unwrap_or(state.status.grid);
-                if !grid.into_iter().all(|side| (2..=65).contains(&side)) {
-                    return Err("grid must contain 2–65 points per axis");
-                }
                 if !display.paired() || !snapshots.read().live {
                     return Err("pair the display and wait for live camera capture");
                 }
-                session.cancel();
-                state.status = Status {
-                    phase: Phase::Running,
-                    grid,
-                    observations: vec![None; grid[0] * grid[1]],
-                    ..Status::default()
+                let plan = plan
+                    .or_else(|| state.validation_mesh.clone().map(Plan::GrayCode))
+                    .unwrap_or(Plan::Grid(state.status.grid));
+                let (status, mesh) = match plan {
+                    Plan::Grid(grid) => {
+                        if !grid.into_iter().all(|side| (2..=65).contains(&side)) {
+                            return Err("grid must contain 2–65 points per axis");
+                        }
+                        let total = grid[0] * grid[1];
+                        (
+                            Status {
+                                grid,
+                                total,
+                                observations: vec![None; total],
+                                ..Status::default()
+                            },
+                            None,
+                        )
+                    }
+                    Plan::GrayCode(mesh) => (
+                        Status {
+                            total: GRAY_PATTERNS,
+                            gray_code: Some(Vec::with_capacity(GRAY_PATTERNS)),
+                            ..Status::default()
+                        },
+                        Some(mesh),
+                    ),
                 };
+                session.cancel();
+                state.status = status;
+                state.status.phase = Phase::Running;
+                state.validation_mesh = mesh;
                 state.outstanding = None;
                 state.need_baseline = true;
             }
@@ -167,6 +205,9 @@ fn advance(
         return Err("camera stopped providing live frames");
     }
     let now = Instant::now();
+    if state.validation_mesh.is_some() {
+        return advance_gray_code(state, session, now);
+    }
     let index = state.status.completed;
     if let Some((id, target)) = state.outstanding {
         match session.result(id, now) {
@@ -190,7 +231,7 @@ fn advance(
             Err(error) => return Err(error),
         }
         state.outstanding = None;
-        if state.status.completed == state.status.observations.len() {
+        if state.status.completed == state.status.total {
             session.cancel();
             state.status.phase = Phase::Complete;
         } else if state.status.completed != index && state.status.completed.is_multiple_of(40) {
@@ -209,5 +250,47 @@ fn advance(
     };
     let command = session.issue(target, now)?;
     state.outstanding = Some((command.id, target));
+    Ok(())
+}
+
+fn advance_gray_code(
+    state: &mut State,
+    session: &Session,
+    now: Instant,
+) -> Result<(), &'static str> {
+    if let Some((id, target)) = state.outstanding {
+        let mesh = state
+            .validation_mesh
+            .as_ref()
+            .ok_or("missing diagnostic geometry")?;
+        let Some(validation) = session.validate_pattern(id, now, mesh)? else {
+            return Ok(());
+        };
+        let results = state
+            .status
+            .gray_code
+            .as_mut()
+            .ok_or("missing diagnostic results")?;
+        results.push(GrayResult {
+            id,
+            target,
+            validation,
+        });
+        state.status.completed += 1;
+        state.outstanding = None;
+        if state.status.completed == GRAY_PATTERNS {
+            state.status.phase = Phase::Complete;
+            session.cancel();
+        }
+    } else {
+        let index = state.status.completed;
+        let target = Target::GrayCode {
+            vertical: index < GRAY_PATTERNS / 2,
+            bit: 7 - ((index / 2) % 8) as u8,
+            inverse: !index.is_multiple_of(2),
+        };
+        let command = session.issue(target, now)?;
+        state.outstanding = Some((command.id, target));
+    }
     Ok(())
 }

@@ -59,7 +59,7 @@ pub struct Command {
     pub target: Target,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PatternValidation {
     pub samples: usize,
     pub spatial_correlation: f64,
@@ -78,7 +78,7 @@ pub enum BoundaryStatus {
     InsufficientCoverage,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BoundaryEdge {
     pub status: BoundaryStatus,
     pub outer_visible: usize,
