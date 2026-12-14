@@ -5,6 +5,7 @@ function metrics(data) {
   const {status, mode, layout, resources} = data;
   const interval = status.negotiated_interval;
   const negotiatedRate = interval ? `${(interval[1] / interval[0]).toFixed(2)} FPS` : "Unavailable";
+  const duration = us => us == null ? "Unavailable" : `${(us / 1000).toFixed(2)} ms`;
   return [
     ["Camera", status.live ? "Live" : "Offline"],
     ["Backend", mode.backend],
@@ -15,7 +16,9 @@ function metrics(data) {
     ["Frames processed", status.frames],
     ["Frames skipped", status.skipped],
     ["Invalid camera frames", status.invalid_frames],
-    ["Last processing time", `${status.processing_us} µs`],
+    ["Last capture read", duration(status.capture_read_us)],
+    ["Last interval between captured frames", duration(status.capture_interval_us)],
+    ["Last processing time", status.live ? duration(status.processing_us) : "Unavailable"],
     ["Frames sent", status.sent],
     ["Fallback frames sent", status.fallback_sent],
     ["Network errors", status.network_errors],

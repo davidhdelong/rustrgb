@@ -208,6 +208,8 @@ pub struct Snapshot {
     pub camera_fallback: Option<LossPolicy>,
     pub crop: Crop,
     pub processing_us: u64,
+    pub capture_read_us: Option<u64>,
+    pub capture_interval_us: Option<u64>,
     pub last_error: Option<String>,
     pub leds: Vec<Option<[u8; 3]>>,
     pub before_color: Vec<Option<[u8; 3]>>,
@@ -334,6 +336,8 @@ impl Snapshots {
             let mut stale = (*snapshot).clone();
             stale.live = false;
             stale.negotiated_interval = None;
+            stale.capture_read_us = None;
+            stale.capture_interval_us = None;
             stale.identifying_led = None;
             stale.leds.clear();
             stale.before_color.clear();
@@ -551,6 +555,7 @@ impl Worker {
                             }
                             opened_before = true;
                             let mut invalid_streak = 0;
+                            let mut previous_capture: Option<Instant> = None;
                             while !stop.load(Ordering::Relaxed) {
                                 let (revision, settings) = color_updates.read();
                                 if revision != stats.color_revision {
@@ -603,13 +608,21 @@ impl Worker {
                                 if stop.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if start.duration_since(capture_started) > camera_timeout {
+                                let read_time = start.duration_since(capture_started);
+                                if read_time > camera_timeout {
                                     let message = "camera returned a frame after its deadline";
                                     events.record(Level::Warn, "camera", message);
                                     stats.last_error = Some(message.into());
                                     break;
                                 }
                                 invalid_streak = 0;
+                                stats.capture_read_us = Some(read_time.as_micros() as u64);
+                                stats.capture_interval_us = previous_capture
+                                    .replace(captured_at)
+                                    .and_then(|previous| {
+                                        captured_at.checked_duration_since(previous)
+                                    })
+                                    .map(|interval| interval.as_micros() as u64);
                                 stats.captured += 1;
                                 if !stats.live {
                                     events.record(Level::Info, "camera", "capture available");
@@ -765,6 +778,8 @@ impl Worker {
                     stats.identifying_led = None;
                     stats.live = false;
                     stats.negotiated_interval = None;
+                    stats.capture_read_us = None;
+                    stats.capture_interval_us = None;
                     stats.leds.clear();
                     stats.before_color.clear();
                     stats.preview = None;

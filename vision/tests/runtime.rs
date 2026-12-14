@@ -147,6 +147,7 @@ fn check_loss(policy: LossPolicy, late_frame: bool) {
     }
     let retained = worker.snapshot();
     assert_eq!(retained.negotiated_interval, Some([1, 60]));
+    assert!(retained.capture_read_us.is_some());
     phase.store(1, Ordering::Relaxed);
     let mut offline_red = Vec::new();
     loop {
@@ -178,6 +179,7 @@ fn check_loss(policy: LossPolicy, late_frame: bool) {
     }
     assert!(worker.snapshot().leds.is_empty());
     assert_eq!(worker.snapshot().negotiated_interval, None);
+    assert_eq!(worker.snapshot().capture_read_us, None);
     assert!(retained.live);
     phase.store(2, Ordering::Relaxed);
     let length = mock.recv(&mut bytes).unwrap();
