@@ -132,7 +132,11 @@ $("review").addEventListener("click", async () => {
     const suspect = suspect_points?.length
       ? ` Check point${suspect_points.length === 1 ? "" : "s"} ${suspect_points.slice(0, 12).map(index => index + 1).join(", ")}${suspect_points.length > 12 ? ` and ${suspect_points.length - 12} more` : ""} for unusually large interpolation error.`
       : "";
-    say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed. Of ${led_coverage.enabled} enabled LED zones, ${led_coverage.invisible} have no samples and ${led_coverage.partial} have partial coverage.${suspect}`);
+    const low = led_coverage.low_resolution;
+    const detail = low.length
+      ? ` ${low.length} zones have too few distinct camera pixels. Check strip indices ${low.slice(0, 8).join(", ")}${low.length > 8 ? ", …" : ""}.`
+      : "";
+    say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed. Of ${led_coverage.enabled} enabled LED zones, ${led_coverage.invisible} have no samples and ${led_coverage.partial} have partial coverage.${detail}${suspect}`);
   } catch (error) { say(error.message); }
 });
 

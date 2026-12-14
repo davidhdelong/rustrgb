@@ -691,10 +691,29 @@ async fn validate_profile(
             .filter(|zone| zone.enabled && zone.offsets.is_empty()).count();
         let partial = map.zones().iter()
             .filter(|zone| zone.enabled && !zone.offsets.is_empty() && zone.missing > 0).count();
+        let min_distinct = sampling.sampling_density.into_iter().product::<usize>().min(4);
+        let low_resolution: Vec<_> = map.zones().iter().enumerate()
+            .filter(|(_, zone)| {
+                if !zone.enabled || zone.missing != 0 {
+                    return false;
+                }
+                let mut distinct = Vec::with_capacity(min_distinct);
+                for &offset in &zone.offsets {
+                    if !distinct.contains(&offset) {
+                        distinct.push(offset);
+                        if distinct.len() == min_distinct {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .map(|(index, _)| index)
+            .collect();
         Ok::<_, &'static str>(Json(serde_json::json!({
             "coverage": mesh.coverage(),
             "suspect_points": crate::calibration::interpolation_outliers(profile.grid, &profile.observations),
-            "led_coverage": {"enabled":enabled, "invisible":invisible, "partial":partial},
+            "led_coverage": {"enabled":enabled, "invisible":invisible, "partial":partial, "low_resolution":low_resolution},
         })))
     }).await;
     match result {
