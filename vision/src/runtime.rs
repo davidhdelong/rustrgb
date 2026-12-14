@@ -495,6 +495,7 @@ impl Worker {
         let measure_flicker = flicker.clone();
         let stop = Arc::clone(&shutdown);
         let frame_deadline = options.camera_timeout.max(Duration::from_secs(1));
+        let output_tolerance = (options.output_period / 8).min(Duration::from_millis(2));
         let publish_deadline = options.camera_timeout + frame_deadline;
         let identification = LedIdentification {
             count: map.zones().len(),
@@ -716,17 +717,21 @@ impl Worker {
                                     stats.leds.fill(Some([0; 3]));
                                     stats.leds[index] = Some([48, 0, 0]);
                                 }
+                                // Let a slightly early camera frame fill the next output slot.
+                                let scheduling_time = start + output_tolerance;
                                 if !calibration_active
-                                    && start >= next_output
+                                    && scheduling_time >= next_output
                                     && let Some(output) = &mut output
                                 {
-                                    let late = start.duration_since(next_output).as_nanos();
+                                    let late =
+                                        scheduling_time.duration_since(next_output).as_nanos();
                                     let period = options.output_period.as_nanos();
                                     let remainder = Duration::new(
                                         ((late % period) / 1_000_000_000) as u64,
                                         ((late % period) % 1_000_000_000) as u32,
                                     );
-                                    next_output = start + options.output_period - remainder;
+                                    next_output =
+                                        scheduling_time + options.output_period - remainder;
                                     for (dst, src) in rgb.iter_mut().zip(&stats.leds) {
                                         *dst = src.unwrap_or([0; 3]);
                                     }
