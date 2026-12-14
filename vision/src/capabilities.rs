@@ -429,7 +429,7 @@ pub fn set_control(path: &Path, id: u32, next: i64) -> io::Result<()> {
     write_control(&Device::open(path)?, id, next)
 }
 
-fn write_control(dev: &Device, id: u32, next: i64) -> io::Result<()> {
+pub(crate) fn write_control(dev: &Device, id: u32, next: i64) -> io::Result<()> {
     let control = dev.control(id)?;
     let query: &QueryExtCtrl = control.as_ref();
     let invalid = || {

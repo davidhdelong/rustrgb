@@ -13,7 +13,11 @@ use nix::{
     time::{ClockId, clock_gettime},
 };
 
-use crate::decode::{Decoder, Matrix, Range, Transfer};
+use crate::{
+    capabilities::write_control,
+    config::CameraControl,
+    decode::{Decoder, Matrix, Range, Transfer},
+};
 
 const BUFFERS: usize = 4;
 
@@ -85,6 +89,14 @@ pub fn devices() -> io::Result<Vec<PathBuf>> {
 
 impl Camera {
     pub fn open(path: &Path, requested: Mode) -> io::Result<Self> {
+        Self::open_with_controls(path, requested, &[])
+    }
+
+    pub fn open_with_controls(
+        path: &Path,
+        requested: Mode,
+        controls: &[CameraControl],
+    ) -> io::Result<Self> {
         if requested.interval.contains(&0)
             || requested.size.into_iter().any(|n| !(1..=4096).contains(&n))
         {
@@ -134,6 +146,16 @@ impl Camera {
             .time_per_frame();
         let (matrix, range, transfer) = metadata(format)?;
         let decoder = Decoder::new(size.map(|n| n as usize), transfer)?;
+        if size == requested.size && encoding == requested.encoding {
+            for control in controls {
+                write_control(&device, control.id, control.value).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("camera control {}: {error}", control.id),
+                    )
+                })?;
+            }
+        }
         let stream = device.stream::<In, Mmap>(ContentType::Video, BUFFERS)?;
         Ok(Self {
             device,

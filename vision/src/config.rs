@@ -110,6 +110,8 @@ pub enum Camera {
         size: [u32; 2],
         fps: u16,
         encoding: PixelFormat,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        controls: Vec<CameraControl>,
         #[serde(default)]
         grid: Option<[usize; 2]>,
         #[serde(default)]
@@ -123,6 +125,14 @@ pub enum Camera {
 pub enum PixelFormat {
     Mjpeg,
     Yuyv,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraControl {
+    pub id: u32,
+    pub value: i64,
 }
 
 const fn default_seed() -> u64 {
@@ -353,6 +363,7 @@ impl Config {
             size,
             fps,
             encoding,
+            controls: Vec::new(),
             grid: None,
             observations: None,
         };
@@ -446,10 +457,21 @@ impl Camera {
                 fps,
                 grid,
                 observations,
+                controls,
                 ..
             } => {
                 if !device.starts_with("/dev") {
                     return Err("camera device must be under /dev");
+                }
+                if controls.len() > 64
+                    || controls.iter().enumerate().any(|(index, control)| {
+                        control.id == 0
+                            || controls[..index]
+                                .iter()
+                                .any(|previous| previous.id == control.id)
+                    })
+                {
+                    return Err("invalid or duplicate camera controls");
                 }
                 match (grid, observations) {
                     (Some(grid), Some(observations)) => {
@@ -630,11 +652,19 @@ mod tests {
         assert!(config.select_capture(device.clone(), [640, 480], 60, PixelFormat::Mjpeg));
         config.calibration_profile = Some("calibration.json".into());
         config.output_enabled = true;
+        if let Camera::V4l2 { controls, .. } = &mut config.camera {
+            controls.push(CameraControl {
+                id: 10094849,
+                value: 1,
+            });
+        }
 
         assert!(!config.select_capture(device.clone(), [640, 480], 30, PixelFormat::Mjpeg));
         assert!(config.output_enabled);
         assert!(config.calibration_profile.is_some());
-        assert!(matches!(config.camera, Camera::V4l2 { fps: 30, .. }));
+        assert!(matches!(config.camera,
+            Camera::V4l2 { fps: 30, ref controls, .. } if controls.len() == 1
+        ));
 
         assert!(config.select_capture(device, [1280, 800], 30, PixelFormat::Mjpeg));
         assert!(!config.output_enabled);
@@ -644,8 +674,9 @@ mod tests {
             Camera::V4l2 {
                 grid: None,
                 observations: None,
+                ref controls,
                 ..
-            }
+            } if controls.is_empty()
         ));
         config.validate().unwrap();
     }

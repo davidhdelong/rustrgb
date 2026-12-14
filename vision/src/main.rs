@@ -212,6 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             size,
             fps,
             encoding,
+            controls,
             grid,
             observations,
         } => {
@@ -249,13 +250,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let source: Box<dyn FnMut() -> io::Result<Box<dyn Source>> + Send> =
                 Box::new(move || {
-                    let camera = V4l2::open(
+                    let camera = V4l2::open_with_controls(
                         &device,
                         Mode {
                             size,
                             interval: [1, u32::from(fps)],
                             encoding,
                         },
+                        &controls,
                     )?;
                     if camera.mode().size != size || camera.mode().encoding != encoding {
                         return Err(io::Error::other(
