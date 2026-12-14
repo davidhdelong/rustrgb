@@ -83,6 +83,29 @@ pub fn perimeter(
     start_index: usize,
     clockwise: bool,
 ) -> Result<Vec<Zone>, &'static str> {
+    perimeter_with_gaps(counts, start_index, clockwise, [[0.; 2]; 4], 0.)
+}
+
+pub fn perimeter_with_gaps(
+    counts: [usize; 4],
+    start_index: usize,
+    clockwise: bool,
+    offsets: [[f32; 2]; 4],
+    bottom_gap: f32,
+) -> Result<Vec<Zone>, &'static str> {
+    if !(0.0..1.0).contains(&bottom_gap)
+        || offsets.iter().any(|&[start, end]| {
+            !(0.0..1.0).contains(&start) || !(0.0..1.0).contains(&end) || start + end >= 1.0
+        })
+    {
+        return Err("invalid perimeter offsets or bottom gap");
+    }
+    let [bottom_start, bottom_end] = offsets[2];
+    let left_of_gap = (1.0 - bottom_gap) * 0.5;
+    let right_of_gap = 1.0 - left_of_gap;
+    if bottom_gap > 0.0 && (bottom_start >= left_of_gap || 1.0 - bottom_end <= right_of_gap) {
+        return Err("bottom gap overlaps a corner offset");
+    }
     let total = counts.into_iter().try_fold(0usize, usize::checked_add);
     let Some(total @ 1..=1000) = total else {
         return Err("expected 1 to 1000 LEDs");
@@ -92,15 +115,33 @@ pub fn perimeter(
     }
     let edges = [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left];
     let mut zones = Vec::with_capacity(total);
-    for (edge, count) in edges.into_iter().zip(counts) {
-        for i in 0..count {
-            zones.push(Zone {
-                edge,
-                start: i as f32 / count as f32,
-                end: (i + 1) as f32 / count as f32,
-                enabled: true,
-                area: None,
-            });
+    for ((edge, count), [start, end_offset]) in edges.into_iter().zip(counts).zip(offsets) {
+        let end = 1.0 - end_offset;
+        let mut append = |count: usize, start: f32, end: f32| {
+            for i in 0..count {
+                let span = end - start;
+                zones.push(Zone {
+                    edge,
+                    start: start + span * (i as f32 / count as f32),
+                    end: start + span * ((i + 1) as f32 / count as f32),
+                    enabled: true,
+                    area: None,
+                });
+            }
+        };
+        if matches!(edge, Edge::Bottom) && bottom_gap > 0.0 && count > 0 {
+            let before = left_of_gap - start;
+            let after = end - right_of_gap;
+            let split = (count as f32 * before / (before + after)).round() as usize;
+            let split = if count > 1 {
+                split.clamp(1, count - 1)
+            } else {
+                split
+            };
+            append(split, start, left_of_gap);
+            append(count - split, right_of_gap, end);
+        } else {
+            append(count, start, end);
         }
     }
     zones.rotate_left(start_index);
@@ -318,6 +359,27 @@ fn luminance([r, g, b]: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perimeter_respects_corner_offsets_and_bottom_gap() {
+        let zones = perimeter_with_gaps(
+            [2, 0, 5, 0],
+            0,
+            true,
+            [[0.1, 0.2], [0.; 2], [0.05, 0.05], [0.; 2]],
+            0.2,
+        )
+        .unwrap();
+        assert_eq!(zones.len(), 7);
+        assert!((zones[0].start - 0.1).abs() < 0.0001);
+        assert!((zones[1].end - 0.8).abs() < 0.0001);
+        assert!(
+            zones[2..]
+                .iter()
+                .all(|zone| zone.end <= 0.40001 || zone.start >= 0.59999)
+        );
+        assert!(perimeter_with_gaps([1; 4], 0, true, [[0.3, 0.]; 4], 0.5).is_err());
+    }
 
     #[test]
     fn layout_starts_at_physical_index_and_reverses_around_it() {

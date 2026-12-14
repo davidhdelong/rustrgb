@@ -16,7 +16,7 @@ use crate::{
     diagnostics::Level,
     fallback::{LossPolicy, ShutdownPolicy},
     output::CONTROLLER_MAX_LEDS,
-    sampling::{Method, Zone, perimeter},
+    sampling::{Method, Zone},
     scenario::{Faults, Scenario},
     synthetic::{Effects, Geometry},
     temporal::{Filter, Timing},
@@ -34,6 +34,8 @@ pub struct Config {
     pub counts: [usize; 4],
     pub start_index: usize,
     pub clockwise: bool,
+    pub corner_offsets: [[f32; 2]; 4],
+    pub bottom_center_gap: f32,
     pub led_layout: Option<Vec<Zone>>,
     pub led_layouts: BTreeMap<String, NamedLayout>,
     pub active_led_layout: Option<String>,
@@ -156,6 +158,8 @@ impl Default for Config {
             counts: [86, 49, 86, 49],
             start_index: 0,
             clockwise: true,
+            corner_offsets: [[0.; 2]; 4],
+            bottom_center_gap: 0.,
             led_layout: None,
             led_layouts: BTreeMap::new(),
             active_led_layout: None,
@@ -283,8 +287,18 @@ impl Config {
         }
         match &self.led_layout {
             Some(zones) => Ok(zones.clone()),
-            None => perimeter(self.counts, self.start_index, self.clockwise),
+            None => self.generated_perimeter(),
         }
+    }
+
+    fn generated_perimeter(&self) -> Result<Vec<Zone>, &'static str> {
+        crate::sampling::perimeter_with_gaps(
+            self.counts,
+            self.start_index,
+            self.clockwise,
+            self.corner_offsets,
+            self.bottom_center_gap,
+        )
     }
 
     pub fn available_color_profiles(&self) -> BTreeMap<String, Color> {
@@ -404,7 +418,7 @@ impl Config {
         if let Some(zones) = &self.led_layout {
             validate_zones(zones)?;
         } else {
-            perimeter(self.counts, self.start_index, self.clockwise)?;
+            self.generated_perimeter()?;
         }
         self.camera.validate()?;
         self.startup_camera()?;
@@ -572,6 +586,7 @@ fn sidecar(path: &Path, suffix: &str) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod named_tests {
     use super::*;
+    use crate::sampling::perimeter;
 
     #[test]
     fn named_selections_are_resolved_and_missing_names_are_rejected() {
