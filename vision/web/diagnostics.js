@@ -9,6 +9,7 @@ function metrics(data) {
     ["Frames acquired", status.captured],
     ["Frames processed", status.frames],
     ["Frames skipped", status.skipped],
+    ["Invalid camera frames", status.invalid_frames],
     ["Last processing time", `${status.processing_us} µs`],
     ["Frames sent", status.sent],
     ["Fallback frames sent", status.fallback_sent],

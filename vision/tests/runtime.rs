@@ -25,6 +25,14 @@ struct Camera {
 
 impl Source for Camera {
     fn read(&mut self, timeout: Duration, frame: &mut Vec<[f32; 3]>) -> io::Result<u32> {
+        if self.generation == 0
+            && self
+                .phase
+                .compare_exchange(3, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
         if self.generation == 0 && self.phase.load(Ordering::Relaxed) != 0 {
             if !self.late_frame {
                 return Err(ErrorKind::NotConnected.into());
@@ -112,6 +120,18 @@ fn check_loss(policy: LossPolicy, late_frame: bool) {
     while !worker.snapshot().live {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
+    }
+    if !late_frame && matches!(policy, LossPolicy::Release) {
+        phase.store(3, Ordering::Relaxed);
+        let initial = worker.snapshot().frames;
+        while worker.snapshot().invalid_frames == 0 || worker.snapshot().frames <= initial + 1 {
+            assert!(
+                Instant::now() < deadline,
+                "capture did not continue after a corrupt frame"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(worker.snapshot().reconnects, 0);
     }
     let retained = worker.snapshot();
     phase.store(1, Ordering::Relaxed);

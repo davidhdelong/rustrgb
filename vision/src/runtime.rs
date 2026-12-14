@@ -186,6 +186,7 @@ pub struct Snapshot {
     pub frames: u64,
     pub captured: u64,
     pub skipped: u64,
+    pub invalid_frames: u64,
     pub sent: u64,
     pub network_errors: u64,
     pub fallback_sent: u64,
@@ -516,6 +517,7 @@ impl Worker {
                                 stats.reconnects += 1;
                             }
                             opened_before = true;
+                            let mut invalid_streak = 0;
                             while !stop.load(Ordering::Relaxed) {
                                 let (revision, settings) = color_updates.read();
                                 if revision != stats.color_revision {
@@ -553,6 +555,14 @@ impl Worker {
                                             format!("{:?}", error.kind()),
                                         );
                                         stats.last_error = Some(error.to_string());
+                                        if error.kind() == ErrorKind::InvalidData {
+                                            stats.invalid_frames += 1;
+                                            invalid_streak += 1;
+                                            if invalid_streak < 3 {
+                                                publish(&stats);
+                                                continue;
+                                            }
+                                        }
                                         break;
                                     }
                                 };
@@ -566,6 +576,7 @@ impl Worker {
                                     stats.last_error = Some(message.into());
                                     break;
                                 }
+                                invalid_streak = 0;
                                 stats.captured += 1;
                                 if !stats.live {
                                     events.record(Level::Info, "camera", "capture available");
