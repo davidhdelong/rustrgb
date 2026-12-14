@@ -16,7 +16,7 @@ cargo fmt --manifest-path vision/Cargo.toml --check
 vision/target/release/rustrgb-vision --config vision/config/simulation.json
 ```
 
-Open `http://SERVER_LAN_IP:8080/`. By request, Vision listens on all IPv4 interfaces. The dashboard is open and calibration commands require an administrator key. Use it on the trusted LAN. Browser mutations check the request origin when present. Set `web_bind` to a particular local address if you need to choose an interface, or to `127.0.0.1` for development on one computer. Vision requires no external cloud service.
+Open `http://SERVER_LAN_IP:8080/`. By request, Vision listens on all IPv4 interfaces. The dashboard is open and calibration commands require an administrator key. Use it on the trusted LAN. Browser mutations check the request origin when present. If another application uses port 8080, set `web_port` to a free port such as 8081 and use that port in the dashboard URL. Set `web_bind` to a particular local address if you need to choose an interface, or to `127.0.0.1` for development on one computer. Vision requires no external cloud service.
 
 The simulation config leaves UDP output disabled. The dashboard shows camera and LED previews and frame counters. The Camera page lists V4L2 devices, USB identity and stable paths where available, supported capture modes, and controls. To change capture mode, read the selected camera's capabilities, enter the format, dimensions and an advertised whole-number frame rate, then click **Validate and download configuration**. Start Vision with the downloaded config to use it. A device, format or resolution change clears the explicit calibration reference and disables UDP in the downloaded configuration so you can check coverage and calibrate first. Scalar controls for the configured device can be adjusted from the Camera page. The calibration editor can validate, save and activate geometry when `profile_directory` is set. On the TV, open `/calibration/display`. In the calibration editor, enter the administrator key, generate a pairing code and enter it on the TV. Then start **Find grid points automatically**. Review the result and correct missed points by freezing a new camera frame and placing points manually.
 
@@ -105,7 +105,7 @@ The installer creates the dedicated `rustrgb-vision` system account and copies t
 
 1. Edit `/etc/rustrgb-vision/config.json`. Prefer the camera's stable path under `/dev/v4l/by-id/`. Select an advertised size, format and rate. Leave output disabled during camera and calibration checks.
 2. Confirm that the camera node is readable and writable by the `video` group. The unit adds this group and permits V4L2 character devices while restricting other device access. Check a custom udev rule if the node is assigned to another group. Keep the physical device namespace available to the service. [systemd execution environment](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
-3. On networks that filter traffic, allow inbound TCP 8080 from your trusted LAN clients and outbound UDP only to your configured controller address and port. Verify that the router does not forward the dashboard outside the LAN.
+3. On networks that filter traffic, allow inbound TCP on the configured `web_port` from your trusted LAN clients and outbound UDP only to your configured controller address and port. Verify that the router does not forward the dashboard outside the LAN.
 4. Reload and start once for commissioning. Enable the service at boot only after the hardware checklist passes.
 
 ```sh
