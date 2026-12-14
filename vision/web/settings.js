@@ -74,6 +74,15 @@ $("edit-settings").addEventListener("submit", async event => {
     output_fps: $("output-fps").valueAsNumber,
     on_camera_loss: mode === "release" ? {mode} : {mode, duration_ms:$("loss-time").valueAsNumber},
     on_shutdown: $("shutdown").value,
+    timing: {
+      ...backup.timing,
+      attack_ms: $("attack-ms").valueAsNumber,
+      decay_ms: $("decay-ms").valueAsNumber,
+      scene_threshold: $("scene-threshold").valueAsNumber,
+      dark_multiplier: $("dark-multiplier").valueAsNumber,
+      screen_off_ms: $("screen-off-ms").valueAsNumber,
+      suppress_flashes: $("suppress-flashes").checked,
+    },
     web_bind: $("web-bind").value.trim(),
     web_port: $("web-port").valueAsNumber,
     log_level: $("log-level").value,
@@ -113,6 +122,12 @@ fetch("/api/v1/config").then(response => {
   $("loss-mode").value = config.on_camera_loss.mode;
   $("loss-time").value = config.on_camera_loss.duration_ms ?? 250;
   $("shutdown").value = config.on_shutdown;
+  $("attack-ms").value = config.timing.attack_ms;
+  $("decay-ms").value = config.timing.decay_ms;
+  $("scene-threshold").value = config.timing.scene_threshold;
+  $("dark-multiplier").value = config.timing.dark_multiplier;
+  $("screen-off-ms").value = config.timing.screen_off_ms;
+  $("suppress-flashes").checked = config.timing.suppress_flashes;
   $("web-bind").value = config.web_bind;
   $("web-port").value = config.web_port;
   $("log-level").value = config.log_level;
