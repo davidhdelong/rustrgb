@@ -122,14 +122,17 @@ $("review").addEventListener("click", async () => {
     const response = await request("/api/v1/calibration/validate", {
       method: "POST", headers: {"Content-Type": "application/json"}, body,
     });
-    const {coverage} = await response.json();
+    const {coverage, suspect_points} = await response.json();
     if (body !== JSON.stringify(draft())) return;
     validated = body;
     $("export").disabled = false;
     $("store").disabled = false;
     $("measure-color").disabled = false;
     $("gray-sweep").disabled = false;
-    say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed.`);
+    const suspect = suspect_points?.length
+      ? ` Check point${suspect_points.length === 1 ? "" : "s"} ${suspect_points.slice(0, 12).map(index => index + 1).join(", ")}${suspect_points.length > 12 ? ` and ${suspect_points.length - 12} more` : ""} for unusually large interpolation error.`
+      : "";
+    say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed.${suspect}`);
   } catch (error) { say(error.message); }
 });
 

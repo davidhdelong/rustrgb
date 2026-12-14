@@ -13,6 +13,44 @@ impl Point {
     }
 }
 
+/// Flag interior observations that disagree with interpolation along both axes.
+pub(crate) fn interpolation_outliers(
+    [columns, rows]: [usize; 2],
+    observations: &[Option<Point>],
+) -> Vec<usize> {
+    let disagrees = |point: Point, a: Point, b: Point| {
+        let residual = (point.x - (a.x + b.x) * 0.5).hypot(point.y - (a.y + b.y) * 0.5);
+        residual > ((b.x - a.x).hypot(b.y - a.y) * 0.18).max(2.0)
+    };
+    let mut suspicious = Vec::new();
+    for y in 1..rows.saturating_sub(1) {
+        for x in 1..columns.saturating_sub(1) {
+            let index = y * columns + x;
+            let [
+                Some(point),
+                Some(left),
+                Some(right),
+                Some(top),
+                Some(bottom),
+            ] = [
+                index,
+                index - 1,
+                index + 1,
+                index - columns,
+                index + columns,
+            ]
+            .map(|i| observations[i])
+            else {
+                continue;
+            };
+            if disagrees(point, left, right) && disagrees(point, top, bottom) {
+                suspicious.push(index);
+            }
+        }
+    }
+    suspicious
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Coverage {
     pub missing_points: usize,
@@ -198,6 +236,21 @@ mod tests {
             }
         }
         max_error
+    }
+
+    #[test]
+    fn interpolation_check_flags_displaced_interior_point() {
+        let mut points = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|index| {
+            Some(Point {
+                x: (index % 3) as f32 * 20.0,
+                y: (index / 3) as f32 * 20.0,
+            })
+        });
+        assert!(interpolation_outliers([3, 3], &points).is_empty());
+        points[4] = Some(Point { x: 29.0, y: 20.0 });
+        assert_eq!(interpolation_outliers([3, 3], &points), [4]);
+        points[1] = None;
+        assert!(interpolation_outliers([3, 3], &points).is_empty());
     }
 
     #[test]

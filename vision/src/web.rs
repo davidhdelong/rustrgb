@@ -668,7 +668,10 @@ async fn validate_profile(
         return Err(mismatch());
     }
     match profile.mesh() {
-        Ok(mesh) => Ok(Json(serde_json::json!({ "coverage": mesh.coverage() }))),
+        Ok(mesh) => Ok(Json(serde_json::json!({
+            "coverage": mesh.coverage(),
+            "suspect_points": crate::calibration::interpolation_outliers(profile.grid, &profile.observations),
+        }))),
         Err(error) => Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": error })),
