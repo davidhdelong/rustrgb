@@ -30,8 +30,8 @@ function selection() {
 
 function render() {
   ctx.clearRect(0, 0, frame.width, frame.height);
-  if (!image || !capture) return;
-  ctx.drawImage(image, 0, 0, frame.width, frame.height);
+  if (!capture) return;
+  if (image) ctx.drawImage(image, 0, 0, frame.width, frame.height);
   const sx = frame.width / capture.size[0];
   const sy = frame.height / capture.size[1];
   const line = (a, b) => {
@@ -75,16 +75,20 @@ function draft() {
 $("grid").addEventListener("change", resetGrid);
 $("name").addEventListener("input", invalidate);
 $("point").addEventListener("input", render);
+async function freezePreview() {
+  const response = await request("/api/v1/preview.bmp");
+  const next = await createImageBitmap(await response.blob());
+  image?.close();
+  image = next;
+  frame.width = image.width;
+  frame.height = image.height;
+  render();
+}
+
 $("freeze").addEventListener("click", async () => {
   if (!capture) return;
   try {
-    const response = await request("/api/v1/preview.bmp");
-    const next = await createImageBitmap(await response.blob());
-    image?.close();
-    image = next;
-    frame.width = image.width;
-    frame.height = image.height;
-    render();
+    await freezePreview();
     say("Frame frozen.");
   } catch (error) { say(error.message); }
 });
@@ -418,9 +422,15 @@ function showScan(status) {
 async function followScan() {
   if (scanPoll) return;
   scanPoll = true;
+  let requestedPreview = false;
   try {
     do {
-      showScan(await (await request(scanPath)).json());
+      const status = await (await request(scanPath)).json();
+      if (!image && status.observations.length && !requestedPreview) {
+        requestedPreview = true;
+        freezePreview().catch(() => {});
+      }
+      showScan(status);
       if (gridPhase !== "running" && gridPhase !== "paused") break;
       await sleep(350);
     } while (true);
@@ -439,7 +449,10 @@ async function controlScan(action, profile = null, color = false) {
   if (scanCommandPending) return;
   scanCommandPending = true;
   try {
-    if (action === "start") await configureMeasurement();
+    if (action === "start") {
+      await configureMeasurement();
+      if (!profile && !image) await freezePreview().catch(() => {});
+    }
     const response = await request(scanPath, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(action === "start" ? {action, ...(profile ? {profile, color} : {grid})} : {action}),
