@@ -19,7 +19,7 @@ function metrics(data) {
     ["Last capture read", duration(status.capture_read_us)],
     ["Last interval between captured frames", duration(status.capture_interval_us)],
     ["Last processing time", status.live ? duration(status.processing_us) : "Unavailable"],
-    ["Frames sent", status.sent],
+    ["UDP frames sent by Vision", status.sent],
     ["Fallback frames sent", status.fallback_sent],
     ["Network errors", status.network_errors],
     ["CPU", resources.cpu_percent == null ? "Unavailable" : `${resources.cpu_percent.toFixed(1)}%`],

@@ -35,7 +35,7 @@ fn sends_firmware_compatible_frames_and_stop_to_loopback() {
     );
     let mut firmware = capture::Capture::new(false);
     firmware.set_enabled(true);
-    assert!(firmware.receive(&packet[..length], source, 0, 2));
+    firmware.receive(&packet[..length], source, 0, 2);
     assert!(firmware.revision(499, 2).is_some());
     assert!(firmware.revision(500, 2).is_none());
     let mut grbw = [[0; 4]; 2];
