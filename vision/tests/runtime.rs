@@ -20,12 +20,16 @@ use rustrgb_vision::{
 struct Camera {
     generation: usize,
     phase: Arc<AtomicUsize>,
+    late_frame: bool,
 }
 
 impl Source for Camera {
-    fn read(&mut self, _timeout: Duration, frame: &mut Vec<[f32; 3]>) -> io::Result<u32> {
+    fn read(&mut self, timeout: Duration, frame: &mut Vec<[f32; 3]>) -> io::Result<u32> {
         if self.generation == 0 && self.phase.load(Ordering::Relaxed) != 0 {
-            return Err(ErrorKind::NotConnected.into());
+            if !self.late_frame {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            thread::sleep(timeout + Duration::from_millis(30));
         }
         thread::sleep(Duration::from_millis(5));
         let color = if self.generation == 0 {
@@ -41,20 +45,25 @@ impl Source for Camera {
 
 #[test]
 fn worker_clears_stale_preview_stops_udp_and_resumes_after_reopen() {
-    check_loss(LossPolicy::Release);
+    check_loss(LossPolicy::Release, false);
 }
 
 #[test]
 fn output_fades_during_a_camera_outage_then_releases() {
-    check_loss(LossPolicy::Fade { duration_ms: 125 });
+    check_loss(LossPolicy::Fade { duration_ms: 125 }, false);
 }
 
 #[test]
 fn output_briefly_holds_during_a_camera_outage_then_releases() {
-    check_loss(LossPolicy::Hold { duration_ms: 125 });
+    check_loss(LossPolicy::Hold { duration_ms: 125 }, false);
 }
 
-fn check_loss(policy: LossPolicy) {
+#[test]
+fn late_frame_is_discarded_and_capture_reopens() {
+    check_loss(LossPolicy::Release, true);
+}
+
+fn check_loss(policy: LossPolicy, late_frame: bool) {
     let mock = UdpSocket::bind("127.0.0.1:0").unwrap();
     mock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let output = Output::connect(mock.local_addr().unwrap(), 1, 123).unwrap();
@@ -80,6 +89,7 @@ fn check_loss(policy: LossPolicy) {
             Ok(Camera {
                 generation,
                 phase: Arc::clone(&camera_phase),
+                late_frame,
             })
         },
         map,
@@ -88,6 +98,7 @@ fn check_loss(policy: LossPolicy) {
         Options {
             reconnect_delay: Duration::from_millis(25),
             on_camera_loss: policy,
+            camera_timeout: Duration::from_millis(80),
             ..Options::default()
         },
         Arc::new(AtomicBool::new(false)),
@@ -125,6 +136,7 @@ fn check_loss(policy: LossPolicy) {
         LossPolicy::Hold { .. } => {
             assert!(!offline_red.is_empty() && offline_red.iter().all(|&v| v == 255));
         }
+        LossPolicy::Release if late_frame => assert!(offline_red.is_empty()),
         LossPolicy::Release => {}
     }
     while worker.snapshot().live {
@@ -158,6 +170,7 @@ fn shutdown_can_let_the_controller_expire_output_without_a_stop_packet() {
             Ok(Camera {
                 generation: 0,
                 phase: Arc::new(AtomicUsize::new(0)),
+                late_frame: false,
             })
         },
         map,

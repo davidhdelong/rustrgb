@@ -363,6 +363,7 @@ pub struct Worker {
     flicker: Meter,
     shutdown: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
+    heartbeat: Arc<Mutex<Instant>>,
 }
 
 impl Worker {
@@ -445,6 +446,8 @@ impl Worker {
             request: Arc::default(),
         };
         let identify = identification.clone();
+        let heartbeat = Arc::new(Mutex::new(Instant::now()));
+        let pulse = Arc::clone(&heartbeat);
         let task = thread::Builder::new()
             .name("vision-light".into())
             .spawn(move || {
@@ -474,6 +477,7 @@ impl Worker {
                 let mut calibration_active = false;
                 let mut opened_before = false;
                 while !stop.load(Ordering::Relaxed) {
+                    *pulse.lock().unwrap() = Instant::now();
                     match open() {
                         Ok(mut source) => {
                             if opened_before {
@@ -503,6 +507,7 @@ impl Worker {
                                     stats.profile_name = Some(prepared.name);
                                 }
                                 let capture_started = Instant::now();
+                                *pulse.lock().unwrap() = capture_started;
                                 let skipped = match source.read(options.camera_timeout, &mut pixels)
                                 {
                                     Ok(skipped) => skipped,
@@ -517,6 +522,15 @@ impl Worker {
                                     }
                                 };
                                 let start = Instant::now();
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if start.duration_since(capture_started) > options.camera_timeout {
+                                    let message = "camera returned a frame after its deadline";
+                                    events.record(Level::Warn, "camera", message);
+                                    stats.last_error = Some(message.into());
+                                    break;
+                                }
                                 stats.captured += 1;
                                 if !stats.live {
                                     events.record(Level::Info, "camera", "capture available");
@@ -733,6 +747,7 @@ impl Worker {
                         if wait.is_zero() {
                             break;
                         }
+                        *pulse.lock().unwrap() = Instant::now();
                         thread::sleep(wait.min(Duration::from_millis(25)));
                     }
                 }
@@ -746,6 +761,7 @@ impl Worker {
             flicker,
             shutdown,
             task: Some(task),
+            heartbeat,
         })
     }
 
@@ -775,6 +791,10 @@ impl Worker {
 
     pub fn snapshots(&self) -> Snapshots {
         self.latest.clone()
+    }
+
+    pub fn heartbeat(&self) -> Arc<Mutex<Instant>> {
+        Arc::clone(&self.heartbeat)
     }
 
     pub fn stop(&mut self) -> thread::Result<()> {

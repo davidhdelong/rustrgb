@@ -373,22 +373,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         }),
     };
-    let result = tokio::runtime::Builder::new_multi_thread()
+    let heartbeat = worker.heartbeat();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(async {
-            let listener =
-                tokio::net::TcpListener::bind((config.web_bind, config.web_port)).await?;
-            println!("RustRGB Vision http://{}", listener.local_addr()?);
-            axum::serve(listener, web::router(state))
-                .with_graceful_shutdown(async move {
-                    while !shutdown.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                })
-                .await
-        });
+        .build()?;
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if heartbeat.lock().unwrap().elapsed() >= Duration::from_secs(10) {
+                eprintln!(
+                    "Vision capture or processing worker stalled. Exiting for supervisor restart."
+                );
+                std::process::exit(1);
+            }
+        }
+    });
+    let result = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((config.web_bind, config.web_port)).await?;
+        println!("RustRGB Vision http://{}", listener.local_addr()?);
+        axum::serve(listener, web::router(state))
+            .with_graceful_shutdown(async move {
+                while !shutdown.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+    });
     worker.stop().map_err(|_| "lighting worker panicked")?;
     result?;
     Ok(())

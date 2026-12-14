@@ -62,6 +62,8 @@ The mesh stores observations on a normalized TV grid as camera-pixel coordinates
 
 Set `on_camera_loss.mode` to `release`, `hold` or `fade`. Hold and fade also take `duration_ms` between 50 and 2000. Vision marks capture offline and clears its live preview immediately. For hold or fade, it sends the cached output briefly before returning control to the ESP32 and reopening the camera. Set `on_shutdown` to `release` to send a stop packet, or to `controller_timeout` to let the ESP32's normal timeout take effect.
 
+Vision discards frames returned after the camera deadline and reopens capture. If the lighting worker makes no progress for ten seconds, Vision exits with an error so a supervisor can restart it. During a hard stall, the controller's receive timeout releases lighting.
+
 The dashboard reads the latest completed snapshot through server-sent events. Preview generation is rate-limited and UI clients do not own camera or UDP buffers. Calibration uses a display acknowledgment, a timed settling period and one or more full-resolution frames. The marker detector compares the averaged image against a black baseline. Optical calibration estimates screen and camera response and requires hardware validation. It does not replace colorimeter measurements or recover video metadata from the light emitted by the TV.
 
 ## Back up and validate configuration
