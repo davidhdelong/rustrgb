@@ -103,15 +103,44 @@ $("toggle-region").addEventListener("click", async () => {
     regionState();
   }
 });
-$("download").addEventListener("click", () => {
-  if (!active) return;
-  const data = JSON.stringify({color: draft()}, null, 2);
+function downloadColor(value, filename) {
+  const data = JSON.stringify(value, null, 2) + "\n";
   const url = URL.createObjectURL(new Blob([data], {type:"application/json"}));
   const link = document.createElement("a");
   link.href = url;
-  link.download = "vision-color.json";
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+$("download").addEventListener("click", () => {
+  if (active && $("settings").reportValidity()) downloadColor({color:draft()}, "vision-color.json");
+});
+
+$("download-profile").addEventListener("click", async () => {
+  if (!active || !$("settings").reportValidity()) return;
+  const name = $("profile-name").value.trim();
+  if (!name) {
+    $("status").textContent = "Enter a name for the color profile.";
+    return;
+  }
+  const color = draft();
+  const button = $("download-profile");
+  button.disabled = true;
+  try {
+    const config = await json("/api/v1/config");
+    config.color_profiles = {...config.color_profiles, [name]:color};
+    config.active_color_profile = name;
+    const validated = await json("/api/v1/config/validate", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(config),
+    });
+    downloadColor(validated, "vision-config-with-color-profile.json");
+    $("status").textContent = `Downloaded a startup configuration with ${name} selected.`;
+  } catch (error) {
+    $("status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 });
 
 function draw(id, colors) {
