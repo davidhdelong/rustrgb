@@ -56,7 +56,9 @@ function draw() {
   ctx.font = "14px system-ui";
   ctx.fillText(`LED ${index()}`, Math.min(x + 12, diagram.width - 70), Math.max(15, y - 8));
   const area = zone.area;
-  const [near, far] = mode.sampling_depths;
+  const near = $("sampling-near").valueAsNumber;
+  const far = $("sampling-far").valueAsNumber;
+  if (!area && (!Number.isFinite(near) || !Number.isFinite(far) || near >= far)) return;
   const corners = area
     ? [[area.x, area.y], [area.x + area.width, area.y], [area.x + area.width, area.y + area.height], [area.x, area.y + area.height]]
     : [[zone.start,near],[zone.end,near],[zone.end,far],[zone.start,far]].map(p => edges[zone.edge](...p));
@@ -176,6 +178,7 @@ $("remove").addEventListener("click", () => {
 $("reset").addEventListener("click", () => {
   if (!mode) return;
   zones = structuredClone(mode.led_layout);
+  resetSampling();
   showSelection();
   $("status").textContent = "Draft reset to the configured layout.";
 });
@@ -189,6 +192,14 @@ $("download").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 });
 
+function resetSampling() {
+  $("sampling-method").value = mode.sampling_method;
+  [$("sampling-near").value, $("sampling-far").value] = mode.sampling_depths;
+  [$("sampling-along").value, $("sampling-across").value] = mode.sampling_density;
+}
+$("sampling-near").addEventListener("input", draw);
+$("sampling-far").addEventListener("input", draw);
+
 $("download-named").addEventListener("click", async () => {
   const name = $("layout-name").value.trim();
   const status = $("status");
@@ -196,6 +207,10 @@ $("download-named").addEventListener("click", async () => {
     status.textContent = "Enter a layout name.";
     return;
   }
+  const inputs = ["sampling-near", "sampling-far", "sampling-along", "sampling-across"];
+  if (!inputs.every(id => $(id).reportValidity())) return;
+  const [near, far, along, across] = inputs.map(id => $(id).valueAsNumber);
+  const method = $("sampling-method").value;
   const draft = structuredClone(zones);
   const button = $("download-named");
   button.disabled = true;
@@ -205,6 +220,9 @@ $("download-named").addEventListener("click", async () => {
     const config = await backup.json();
     config.led_layouts = {...config.led_layouts, [name]: draft};
     config.active_led_layout = name;
+    config.sampling_depths = [near, far];
+    config.sampling_density = [along, across];
+    config.sampling_method = method;
     config.output_enabled = false;
     const response = await fetch("/api/v1/config/validate", {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(config),
@@ -230,6 +248,8 @@ fetch("/api/v1/mode").then(response => {
   return response.json();
 }).then(data => {
   mode = data;
+  resetSampling();
+  $("sampling-settings").disabled = false;
   $("identify-index").max = data.led_layout.length - 1;
   $("identify-status").textContent = data.output_enabled ? "" : "UDP output is disabled. Identification appears in the diagram.";
   zones = structuredClone(data.led_layout);

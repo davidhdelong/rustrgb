@@ -24,6 +24,21 @@
           <label>Layout name <input id="layout-name" maxlength="64" placeholder="e.g. Living room"></label>
           <button id="download-named">Download configuration with named layout</button>
         </div>
+        <fieldset id="sampling-settings" disabled>
+          <legend>Draft sampling settings</legend>
+          <div class="color-fields">
+            <label>Method <select id="sampling-method">
+              <option value="mean">Mean</option><option value="median">Median</option>
+              <option value="trimmed_mean">Trimmed mean</option><option value="dominant">Dominant color</option>
+              <option value="saturation_weighted">Saturation weighted</option>
+              <option value="brightness_weighted">Brightness weighted</option><option value="robust">Robust</option>
+            </select></label>
+            <label>Near depth <input id="sampling-near" type="number" min="0" max=".5" step="any" required></label>
+            <label>Far depth <input id="sampling-far" type="number" min="0" max=".5" step="any" required></label>
+            <label>Samples along zone <input id="sampling-along" type="number" min="1" max="32" required></label>
+            <label>Samples across zone <input id="sampling-across" type="number" min="1" max="32" required></label>
+          </div>
+        </fieldset>
         <form id="zone">
           <label><input id="enabled" type="checkbox"> Enabled</label>
           <label>Placement <select id="placement"><option value="edge">Screen edge</option><option value="area">Custom area</option></select></label>
