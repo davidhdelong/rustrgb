@@ -3,9 +3,13 @@ let report;
 
 function metrics(data) {
   const {status, mode, layout, resources} = data;
+  const interval = status.negotiated_interval;
+  const negotiatedRate = interval ? `${(interval[1] / interval[0]).toFixed(2)} FPS` : "Unavailable";
   return [
     ["Camera", status.live ? "Live" : "Offline"],
     ["Backend", mode.backend],
+    ["Requested camera rate", `${mode.requested_fps} FPS`],
+    ["Negotiated camera rate", negotiatedRate],
     ["Frames acquired", status.captured],
     ["Frames processed", status.frames],
     ["Frames skipped", status.skipped],

@@ -28,6 +28,11 @@ use crate::{
 pub trait Source {
     fn read(&mut self, timeout: Duration, pixels: &mut Vec<Rgb>) -> io::Result<u32>;
 
+    /// Negotiated interval in seconds as a numerator and denominator.
+    fn negotiated_interval(&self) -> Option<[u32; 2]> {
+        None
+    }
+
     fn read_timed(
         &mut self,
         timeout: Duration,
@@ -39,6 +44,10 @@ pub trait Source {
 }
 
 impl Source for Box<dyn Source> {
+    fn negotiated_interval(&self) -> Option<[u32; 2]> {
+        (**self).negotiated_interval()
+    }
+
     fn read(&mut self, timeout: Duration, pixels: &mut Vec<Rgb>) -> io::Result<u32> {
         (**self).read(timeout, pixels)
     }
@@ -159,6 +168,11 @@ impl Source for SyntheticSource {
 
 #[cfg(target_os = "linux")]
 impl Source for crate::camera::Camera {
+    fn negotiated_interval(&self) -> Option<[u32; 2]> {
+        let interval = self.mode().interval;
+        (!interval.contains(&0)).then_some(interval)
+    }
+
     fn read(&mut self, timeout: Duration, pixels: &mut Vec<Rgb>) -> io::Result<u32> {
         self.next(timeout, pixels)
             .map(|frame| frame.skipped_since_last)
@@ -187,6 +201,7 @@ pub struct Snapshot {
     pub captured: u64,
     pub skipped: u64,
     pub invalid_frames: u64,
+    pub negotiated_interval: Option<[u32; 2]>,
     pub sent: u64,
     pub network_errors: u64,
     pub fallback_sent: u64,
@@ -316,6 +331,7 @@ impl Snapshots {
         {
             let mut stale = (*snapshot).clone();
             stale.live = false;
+            stale.negotiated_interval = None;
             stale.identifying_led = None;
             stale.leds.clear();
             stale.before_color.clear();
@@ -513,6 +529,7 @@ impl Worker {
                     *pulse.lock().unwrap() = Instant::now();
                     match open() {
                         Ok(mut source) => {
+                            stats.negotiated_interval = source.negotiated_interval();
                             if opened_before {
                                 stats.reconnects += 1;
                             }
@@ -731,6 +748,7 @@ impl Worker {
                     identify.cancel();
                     stats.identifying_led = None;
                     stats.live = false;
+                    stats.negotiated_interval = None;
                     stats.leds.clear();
                     stats.before_color.clear();
                     stats.preview = None;

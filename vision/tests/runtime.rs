@@ -24,6 +24,14 @@ struct Camera {
 }
 
 impl Source for Camera {
+    fn negotiated_interval(&self) -> Option<[u32; 2]> {
+        Some(if self.generation == 0 {
+            [1, 60]
+        } else {
+            [1, 30]
+        })
+    }
+
     fn read(&mut self, timeout: Duration, frame: &mut Vec<[f32; 3]>) -> io::Result<u32> {
         if self.generation == 0
             && self
@@ -134,6 +142,7 @@ fn check_loss(policy: LossPolicy, late_frame: bool) {
         assert_eq!(worker.snapshot().reconnects, 0);
     }
     let retained = worker.snapshot();
+    assert_eq!(retained.negotiated_interval, Some([1, 60]));
     phase.store(1, Ordering::Relaxed);
     let mut offline_red = Vec::new();
     loop {
@@ -164,6 +173,7 @@ fn check_loss(policy: LossPolicy, late_frame: bool) {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(worker.snapshot().leds.is_empty());
+    assert_eq!(worker.snapshot().negotiated_interval, None);
     assert!(retained.live);
     phase.store(2, Ordering::Relaxed);
     let length = mock.recv(&mut bytes).unwrap();
