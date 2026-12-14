@@ -1,6 +1,6 @@
 # RustRGB Vision development report
 
-This report records the development results at revision `1ba05a8`. Vision has been built and exercised locally with simulated capture and loopback output. Hardware commissioning remains pending.
+The release build and Rust test results below were recorded at revision `1ba05a8`. Vision has been built and exercised locally with simulated capture and loopback output. Hardware commissioning remains pending.
 
 ## Source and deliverables
 
@@ -21,6 +21,7 @@ The capture worker reads a single source, maps LED zones through a piecewise-aff
 - All 56 Rust tests passed, covering configuration, geometry, camera fixtures and recovery, color, bars, network framing and the web API.
 - The simulated display client previously verified pairing, viewport rejection, heartbeat expiry and server-driven grid, Gray-code and color scans. The latest Rust test run was separate from that display check.
 - A three-second 1920 × 1200 synthetic run produced 181 RGB1 packets for 181 processed frames at approximately 60 packets per second. Packets went to a loopback mock receiver.
+- At revision `8fefac1`, a local injected replay read stall caused the debug binary to exit with status 1 after 10.06 seconds. The test ran with UDP disabled and no service manager.
 
 The [processing benchmark](README.md#processing-benchmark) records median, P95 and P99 for all 16 resolution and LED-count combinations. On the development host, P99 ranged from 12.64 to 156.51 microseconds for the timed post-decode path. These figures exclude camera transport, decoding, the dashboard and physical LED latency.
 
@@ -29,6 +30,6 @@ The [processing benchmark](README.md#processing-benchmark) records median, P95 a
 - Verify the real camera's advertised and negotiated modes, USB link, lens coverage, usable pixel density and V4L2 control behavior. Camera selection and mode changes currently take effect on restart.
 - Verify pairing and fullscreen rendering on the target TV, desktop and mobile browsers. The simulated client verifies the protocol. The prior headless Chrome smoke test did not complete.
 - Check boundary diagnostics against actual TV overscan, browser obstructions and mounting gaps. Check SDR and HDR appearance and regional color correction against independent reference patterns.
-- Verify RGB1 output on the physical controller, measure end-to-end latency and run the extended stability test on the intended host. The supervisor restart behavior after a hard capture stall remains unverified.
+- Verify RGB1 output on the physical controller, measure end-to-end latency and run the extended stability test on the intended host. Automatic restart by the installed supervisor remains unverified.
 
 The [installation instructions](README.md#prepare-for-future-installation) cover build, installation, calibration credentials and rollback. The [hardware test plan](HARDWARE_TEST_PLAN.md) covers commissioning in order. Deployment and physical testing require separate authorization.
