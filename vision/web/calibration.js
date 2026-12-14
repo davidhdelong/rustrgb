@@ -122,7 +122,7 @@ $("review").addEventListener("click", async () => {
     const response = await request("/api/v1/calibration/validate", {
       method: "POST", headers: {"Content-Type": "application/json"}, body,
     });
-    const {coverage, suspect_points} = await response.json();
+    const {coverage, suspect_points, led_coverage} = await response.json();
     if (body !== JSON.stringify(draft())) return;
     validated = body;
     $("export").disabled = false;
@@ -132,7 +132,7 @@ $("review").addEventListener("click", async () => {
     const suspect = suspect_points?.length
       ? ` Check point${suspect_points.length === 1 ? "" : "s"} ${suspect_points.slice(0, 12).map(index => index + 1).join(", ")}${suspect_points.length > 12 ? ` and ${suspect_points.length - 12} more` : ""} for unusually large interpolation error.`
       : "";
-    say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed.${suspect}`);
+    say(`${coverage.valid_triangles} of ${coverage.total_triangles} triangles usable. ${coverage.missing_points} points missing. ${coverage.compressed_triangles} triangles too compressed. Of ${led_coverage.enabled} enabled LED zones, ${led_coverage.invisible} have no samples and ${led_coverage.partial} have partial coverage.${suspect}`);
   } catch (error) { say(error.message); }
 });
 

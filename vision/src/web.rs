@@ -34,7 +34,7 @@ use crate::{
     profile::{CaptureIdentity, MAX_PROFILE_BYTES, Profile, Store},
     regional::{GRID, Measurements, Sampler},
     runtime::{AdaptiveSampling, CalibrationUpdate, ColorControl, LedIdentification, Snapshots},
-    sampling::Zone,
+    sampling::{SamplingMap, Zone},
     scan::{Action as ScanAction, GridScan, Plan as ScanPlan},
 };
 
@@ -667,14 +667,45 @@ async fn validate_profile(
     if state.mode.get("capture") != Some(&identity) {
         return Err(mismatch());
     }
-    match profile.mesh() {
-        Ok(mesh) => Ok(Json(serde_json::json!({
+    #[derive(serde::Deserialize)]
+    struct SamplingGeometry {
+        led_layout: Vec<Zone>,
+        sampling_depths: [f32; 2],
+        sampling_density: [usize; 2],
+    }
+
+    let sampling: SamplingGeometry = serde_json::from_value(state.mode).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":"Running layout is unavailable"})),
+        )
+    })?;
+    let result = tokio::task::spawn_blocking(move || {
+        let mesh = profile.mesh()?;
+        let map = SamplingMap::new(
+            &mesh, profile.capture.size, &sampling.led_layout, sampling.sampling_depths,
+            sampling.sampling_density,
+        )?;
+        let enabled = map.zones().iter().filter(|zone| zone.enabled).count();
+        let invisible = map.zones().iter()
+            .filter(|zone| zone.enabled && zone.offsets.is_empty()).count();
+        let partial = map.zones().iter()
+            .filter(|zone| zone.enabled && !zone.offsets.is_empty() && zone.missing > 0).count();
+        Ok::<_, &'static str>(Json(serde_json::json!({
             "coverage": mesh.coverage(),
             "suspect_points": crate::calibration::interpolation_outliers(profile.grid, &profile.observations),
-        }))),
-        Err(error) => Err((
+            "led_coverage": {"enabled":enabled, "invisible":invisible, "partial":partial},
+        })))
+    }).await;
+    match result {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(error)) => Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": error })),
+        )),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Calibration validation worker failed" })),
         )),
     }
 }

@@ -70,6 +70,9 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
             color_profiles: Arc::new(Default::default()),
             mode: serde_json::json!({
                 "backend":"Synthetic",
+                "led_layout": layout,
+                "sampling_depths": [0.02,0.06],
+                "sampling_density": [4,4],
                 "capture":{"backend":"synthetic","device":null,"encoding":"linear_rgb","size": size}
             }),
         });
@@ -143,6 +146,8 @@ fn preview_and_stream_clients_do_not_stop_the_lighting_worker() {
         let coverage: serde_json::Value =
             serde_json::from_slice(&to_bytes(valid.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(coverage["coverage"]["missing_points"], 1);
+        assert_eq!(coverage["led_coverage"]["enabled"], 8);
+        assert!(coverage["led_coverage"]["invisible"].as_u64().unwrap() > 0);
         assert_eq!(coverage["coverage"]["valid_triangles"], 3);
         profile["capture"]["size"] = serde_json::json!([640, 480]);
         assert_eq!(
