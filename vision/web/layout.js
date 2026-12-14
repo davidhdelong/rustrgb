@@ -109,6 +109,8 @@ function showSelection() {
   if (!zone) return;
   $("led").value = index();
   $("led").max = zones.length - 1;
+  $("move-index").max = zones.length - 1;
+  $("move-index").value = index();
   $("enabled").checked = zone.enabled;
   $("placement").value = zone.area ? "area" : "edge";
   $("side").value = zone.edge;
@@ -174,6 +176,18 @@ $("remove").addEventListener("click", () => {
   zones.splice(index(), 1);
   showSelection();
   $("status").textContent = `Draft contains ${zones.length} LEDs. Match the count to the physical controller before enabling output.`;
+});
+$("move-led").addEventListener("click", () => {
+  const destination = $("move-index");
+  if (!zones.length || !destination.reportValidity()) return;
+  const previous = index();
+  const target = destination.valueAsNumber;
+  if (target === previous) return;
+  const [zone] = zones.splice(previous, 1);
+  zones.splice(target, 0, zone);
+  $("led").value = target;
+  showSelection();
+  $("status").textContent = `Moved LED ${previous} to index ${target} in the layout draft.`;
 });
 $("reset").addEventListener("click", () => {
   if (!mode) return;
