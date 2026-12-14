@@ -86,7 +86,7 @@ Vision retains the previous valid configuration as `config.json.previous`. If th
 
 Use **Settings** to choose a camera preset and LED layout. Enter a name in **Save camera preset as** to create a preset from the selected camera with the current frame rate. Use **Download configuration with named layout** in the LED layout editor to add and select the current draft under a name. An exported selection change disables UDP pending a check of calibration and strip order. Apply the downloaded file and restart Vision.
 
-In JSON, `camera_profiles` maps names to the same values accepted by `camera`. The `led_layouts` map holds named arrays of zones. Set `active_camera_profile` and `active_led_layout` to select entries. Leave a selector null to use its inline settings. Saved television calibration profiles continue to be selected separately from the Calibration page.
+In JSON, `camera_profiles` maps names to the same values accepted by `camera`. Each entry in `led_layouts` can be an array of zones or an object with `zones`, `sampling_depths`, `sampling_density`, and `sampling_method`. Array entries use the global sampling settings. Set `active_camera_profile` and `active_led_layout` to select entries. Leave a selector null to use its inline settings. Saved television calibration profiles continue to be selected separately from the Calibration page.
 
 ## Prepare for future installation
 

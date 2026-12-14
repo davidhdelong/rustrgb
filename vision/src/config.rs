@@ -35,7 +35,7 @@ pub struct Config {
     pub start_index: usize,
     pub clockwise: bool,
     pub led_layout: Option<Vec<Zone>>,
-    pub led_layouts: BTreeMap<String, Vec<Zone>>,
+    pub led_layouts: BTreeMap<String, NamedLayout>,
     pub active_led_layout: Option<String>,
     pub sampling_depths: [f32; 2],
     pub sampling_density: [usize; 2],
@@ -56,6 +56,31 @@ pub struct Config {
     pub black_bars: BarSettings,
     pub calibration_profile: Option<PathBuf>,
     pub profile_directory: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum NamedLayout {
+    Zones(Vec<Zone>),
+    WithSampling(LayoutSettings),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutSettings {
+    pub zones: Vec<Zone>,
+    pub sampling_depths: [f32; 2],
+    pub sampling_density: [usize; 2],
+    pub sampling_method: Method,
+}
+
+impl NamedLayout {
+    fn zones(&self) -> &[Zone] {
+        match self {
+            Self::Zones(zones) => zones,
+            Self::WithSampling(layout) => &layout.zones,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -241,13 +266,32 @@ impl Config {
             return self
                 .led_layouts
                 .get(name)
-                .cloned()
+                .map(|layout| layout.zones().to_vec())
                 .ok_or("unknown LED layout");
         }
         match &self.led_layout {
             Some(zones) => Ok(zones.clone()),
             None => perimeter(self.counts, self.start_index, self.clockwise),
         }
+    }
+
+    pub fn startup_sampling(&self) -> ([f32; 2], [usize; 2], Method) {
+        if let Some(NamedLayout::WithSampling(layout)) = self
+            .active_led_layout
+            .as_ref()
+            .and_then(|name| self.led_layouts.get(name))
+        {
+            return (
+                layout.sampling_depths,
+                layout.sampling_density,
+                layout.sampling_method,
+            );
+        }
+        (
+            self.sampling_depths,
+            self.sampling_density,
+            self.sampling_method,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -302,15 +346,7 @@ impl Config {
         {
             return Err("invalid camera timeouts or UDP output configuration");
         }
-        if !(0.0..self.sampling_depths[1]).contains(&self.sampling_depths[0])
-            || !(0.0..=0.5).contains(&self.sampling_depths[1])
-            || !self
-                .sampling_density
-                .into_iter()
-                .all(|n| (1..=32).contains(&n))
-        {
-            return Err("invalid sampling configuration");
-        }
+        validate_sampling(self.sampling_depths, self.sampling_density)?;
         if self.camera_profiles.len() > 16 || self.led_layouts.len() > 16 {
             return Err("too many camera profiles or LED layouts");
         }
@@ -318,9 +354,12 @@ impl Config {
             validate_name(name)?;
             camera.validate()?;
         }
-        for (name, zones) in &self.led_layouts {
+        for (name, layout) in &self.led_layouts {
             validate_name(name)?;
-            validate_zones(zones)?;
+            validate_zones(layout.zones())?;
+            if let NamedLayout::WithSampling(settings) = layout {
+                validate_sampling(settings.sampling_depths, settings.sampling_density)?;
+            }
         }
         if let Some(zones) = &self.led_layout {
             validate_zones(zones)?;
@@ -409,6 +448,16 @@ fn validate_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_sampling(depths: [f32; 2], density: [usize; 2]) -> Result<(), &'static str> {
+    if !(0.0..depths[1]).contains(&depths[0])
+        || !(0.0..=0.5).contains(&depths[1])
+        || !density.into_iter().all(|n| (1..=32).contains(&n))
+    {
+        return Err("invalid sampling configuration");
+    }
+    Ok(())
+}
+
 fn validate_zones(zones: &[Zone]) -> Result<(), &'static str> {
     if zones.is_empty() || zones.len() > 1000 || zones.iter().any(|zone| !zone.is_valid()) {
         return Err("invalid custom LED layout");
@@ -484,6 +533,19 @@ mod named_tests {
                 ..
             }
         ));
+        assert_eq!(config.startup_sampling().1, [8, 4]);
+        let zones = input["led_layouts"]["Desk strip"].take();
+        input["led_layouts"]["Desk strip"] = serde_json::json!({
+            "zones": zones,
+            "sampling_depths": [0.01, 0.07],
+            "sampling_density": [12, 5],
+            "sampling_method": "median"
+        });
+        let config = Config::from_json(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert!(matches!(
+            config.startup_sampling(),
+            ([0.01, 0.07], [12, 5], Method::Median)
+        ));
         input["active_led_layout"] = "missing".into();
         assert!(Config::from_json(&serde_json::to_vec(&input).unwrap()).is_err());
     }
@@ -496,9 +558,10 @@ mod named_tests {
             active_led_layout: Some("Large test".into()),
             ..Config::default()
         };
-        config
-            .led_layouts
-            .insert("Large test".into(), perimeter([100; 4], 0, true).unwrap());
+        config.led_layouts.insert(
+            "Large test".into(),
+            NamedLayout::Zones(perimeter([100; 4], 0, true).unwrap()),
+        );
         assert_eq!(
             config.validate(),
             Err("layout exceeds the RustRGB firmware LED limit")

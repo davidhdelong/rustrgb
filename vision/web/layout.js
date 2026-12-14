@@ -218,11 +218,13 @@ $("download-named").addEventListener("click", async () => {
     const backup = await fetch("/api/v1/config");
     if (!backup.ok) throw new Error("Could not load startup configuration.");
     const config = await backup.json();
-    config.led_layouts = {...config.led_layouts, [name]: draft};
+    config.led_layouts = {...config.led_layouts, [name]: {
+      zones: draft,
+      sampling_depths: [near, far],
+      sampling_density: [along, across],
+      sampling_method: method,
+    }};
     config.active_led_layout = name;
-    config.sampling_depths = [near, far];
-    config.sampling_density = [along, across];
-    config.sampling_method = method;
     config.output_enabled = false;
     const response = await fetch("/api/v1/config/validate", {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(config),

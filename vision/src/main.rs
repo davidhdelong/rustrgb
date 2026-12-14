@@ -71,6 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.validate()?;
     let startup_config = serde_json::to_value(&config)?;
     let mut layout = config.startup_layout()?;
+    let (depths, density, sampling_method) = config.startup_sampling();
     let camera = config.startup_camera()?.clone();
     let store = config.profile_directory.clone().map(Store::new);
     let mut profile_warnings = Vec::new();
@@ -279,8 +280,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let size = capture.size;
-    let depths = config.sampling_depths;
-    let density = config.sampling_density;
     let map = SamplingMap::new(&mesh, size, &layout, depths, density)?;
     if config.black_bars.enabled && calibrated {
         options.adaptive_sampling = Some(AdaptiveSampling {
@@ -319,7 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut worker = Worker::start(
         source,
         map,
-        config.sampling_method,
+        sampling_method,
         output,
         options,
         Arc::clone(&shutdown),
@@ -345,7 +344,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "active_led_layout": config.active_led_layout,
         "sampling_depths": depths,
         "sampling_density": density,
-        "sampling_method": config.sampling_method,
+        "sampling_method": sampling_method,
     });
     let mut color_profiles = BTreeMap::from([
         ("SDR".to_string(), Color::default()),
