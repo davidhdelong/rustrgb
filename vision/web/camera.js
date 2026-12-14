@@ -301,3 +301,32 @@ $("flicker-start").addEventListener("click", async () => {
     $("flicker-start").disabled = false;
   }
 });
+
+const livePreview = $("preview");
+const previewState = $("preview-state");
+let previewRevision;
+const previewEvents = new EventSource("/api/v1/events");
+
+function clearPreview(message) {
+  previewRevision = null;
+  livePreview.hidden = true;
+  livePreview.removeAttribute("src");
+  previewState.textContent = message;
+}
+
+previewEvents.addEventListener("status", event => {
+  const status = JSON.parse(event.data);
+  if (!status.live || !status.preview_revision) {
+    clearPreview("Waiting for the configured camera…");
+  } else if (previewRevision !== status.preview_revision) {
+    previewRevision = status.preview_revision;
+    livePreview.src = `/api/v1/preview.bmp?frame=${previewRevision}`;
+  }
+});
+livePreview.addEventListener("load", () => {
+  if (previewRevision == null) return;
+  livePreview.hidden = false;
+  previewState.textContent = "Showing the configured capture source.";
+});
+livePreview.addEventListener("error", () => clearPreview("Camera preview unavailable."));
+previewEvents.addEventListener("error", () => clearPreview("Reconnecting to Vision…"));

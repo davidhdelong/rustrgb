@@ -8,7 +8,7 @@
   <script src="/camera.js" defer></script>
 </head>
 <body>
-  <header><h1>Camera</h1><nav><a href="/">Dashboard and preview</a><a href="/calibration">Calibration</a></nav></header>
+  <header><h1>Camera</h1><nav><a href="/">Dashboard</a><a href="/calibration">Calibration</a></nav></header>
   <main>
     <div class="controls">
       <label>V4L2 device <select id="devices"></select></label>
@@ -35,6 +35,11 @@
       </section>
       <section><h2>Camera controls</h2><p id="edit-state"></p><div id="controls"></div></section>
     </div>
+    <section>
+      <h2>Live preview</h2>
+      <p id="preview-state" role="status">Waiting for the configured camera…</p>
+      <div class="preview"><img id="preview" hidden alt="Latest frame from the configured capture source"></div>
+    </section>
     <section>
       <h2>Calibration exposure and white balance</h2>
       <p>Show a steady, neutral-gray picture before measuring. The camera will adjust for a few seconds and then switch to manual settings.</p>
