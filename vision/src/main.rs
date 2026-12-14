@@ -170,6 +170,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Camera::File { path, size, fps } => {
             let period = camera_period(fps)?;
+            if check {
+                Replay::open(&path, size, period)
+                    .and_then(|mut replay| replay.read(Duration::from_secs(1), &mut Vec::new()))
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("Could not validate the replay source: {error}"),
+                        )
+                    })?;
+            }
             let capture = CaptureIdentity {
                 backend: "file".into(),
                 device: Some(path.to_string_lossy().into_owned()),

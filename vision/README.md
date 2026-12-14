@@ -74,7 +74,7 @@ Use **Settings** to edit the startup camera rate, controller destination, reconn
 vision/target/release/rustrgb-vision --check-config /path/to/config.json
 ```
 
-The check exits without starting capture, binding HTTP, or connecting UDP. With UDP disabled, a normal startup can fall back to preview when an explicitly configured calibration is unavailable or incompatible. Configuration checks and startup with UDP enabled still require that explicit profile to validate. To validate and atomically replace the startup file, run the following with access to its directory, then restart Vision.
+The check exits without starting live capture, binding HTTP, or connecting UDP. For file replay, it also decodes the first frame to verify the input and dimensions. With UDP disabled, a normal startup can fall back to preview when an explicitly configured calibration is unavailable or incompatible. Configuration checks and startup with UDP enabled still require that explicit profile to validate. To validate and atomically replace the startup file, run the following with access to its directory, then restart Vision.
 
 ```sh
 vision/target/release/rustrgb-vision --apply-config vision-config-validated.json /path/to/config.json
