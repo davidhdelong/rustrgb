@@ -25,6 +25,8 @@ The capture worker reads a single source, maps LED zones through a piecewise-aff
 
 The [processing benchmark](README.md#processing-benchmark) records median, P95 and P99 for all 16 resolution and LED-count combinations. On the development host, P99 ranged from 12.64 to 156.51 microseconds for the timed post-decode path. These figures exclude camera transport, decoding, the dashboard and physical LED latency.
 
+A local V4L2 discovery check found the host's integrated Microdia webcam (USB ID `0c45:6738`) at 480 Mbit/s. Vision listed MJPEG and YUYV and 18 controls while running with synthetic capture. The ELP AR0234 camera was absent.
+
 ## Remaining validation and limitations
 
 - Verify the real camera's advertised and negotiated modes, USB link, lens coverage, usable pixel density and V4L2 control behavior. Camera selection and mode changes currently take effect on restart.
