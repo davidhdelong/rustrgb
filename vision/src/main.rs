@@ -339,12 +339,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if color_profiles.len() > 16 {
         return Err("too many color profiles".into());
     }
-    let calibration_key = std::env::var("RUSTRGB_VISION_CALIBRATION_KEY")
-        .ok()
-        .filter(|key| {
-            (32..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
-        })
-        .map(Arc::<str>::from);
+    let calibration_key = calibration_key();
     let state = AppState {
         snapshots: worker.snapshots(),
         identification: worker.identification(),
@@ -403,6 +398,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     worker.stop().map_err(|_| "lighting worker panicked")?;
     result?;
     Ok(())
+}
+
+fn calibration_key() -> Option<Arc<str>> {
+    let from_env = || std::env::var("RUSTRGB_VISION_CALIBRATION_KEY").ok();
+    let key = match std::env::var_os("CREDENTIALS_DIRECTORY") {
+        Some(directory) => {
+            let path = Path::new(&directory).join("calibration-key");
+            match std::fs::read_to_string(path) {
+                Ok(key) => Some(key),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => from_env(),
+                Err(_) => {
+                    eprintln!("Vision could not read its calibration credential.");
+                    None
+                }
+            }
+        }
+        None => from_env(),
+    }?;
+    let key = key.trim_end_matches(['\r', '\n']);
+    if (32..=128).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        Some(Arc::from(key))
+    } else {
+        eprintln!(
+            "Vision calibration key must contain 32–128 printable ASCII characters without spaces."
+        );
+        None
+    }
 }
 
 fn camera_period(fps: u16) -> Result<Duration, &'static str> {

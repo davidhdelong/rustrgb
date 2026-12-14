@@ -110,6 +110,20 @@ sudo systemctl start rustrgb-vision.service
 journalctl -u rustrgb-vision.service -f
 ```
 
+To enable calibration controls for the future systemd installation, create a root-only key file and add a service override. Run these commands on the host only when installation is authorized.
+
+```sh
+sudo sh -c 'umask 077; set -C; openssl rand -hex 24 > /etc/rustrgb-vision/calibration-key'
+sudo systemctl edit rustrgb-vision.service
+```
+
+Put the following in the override. Start or restart Vision after saving it. Enter the key in the calibration editor when pairing a TV. Vision also accepts the environment variable for local development. [systemd credentials](https://systemd.io/CREDENTIALS/)
+
+```ini
+[Service]
+LoadCredential=calibration-key:/etc/rustrgb-vision/calibration-key
+```
+
 For an upgrade, back up `/etc/rustrgb-vision/` and `/var/lib/rustrgb-vision/`, run the installer with the new executable, reload systemd and restart the service. The installer keeps the previous executable and unit as `.previous` files. For rollback, stop the service, restore both corresponding files and the configuration backup if its schema changed, then run `systemctl daemon-reload` and start the service again.
 
 To remove the executable and unit, first run `sudo systemctl disable --now rustrgb-vision.service`, then run `sudo vision/deploy/uninstall.sh`. Configuration, the service account and saved profiles remain available for reinstallation.
