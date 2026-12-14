@@ -4,6 +4,7 @@ let mode;
 let epoch = 0;
 let canLockColor = false;
 let lockingColor = false;
+let measuredLock;
 let captureFormats = [];
 const captureForm = $("capture-config");
 const activePath = () => mode?.capture?.device;
@@ -16,6 +17,15 @@ async function request(path, options) {
     throw new Error(error.error || `Camera request failed (${response.status})`);
   }
   return response;
+}
+
+function downloadConfig(config, filename) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2) + "\n"], {type:"application/json"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
 function formatInterval(interval) {
@@ -103,12 +113,7 @@ captureForm.addEventListener("submit", async event => {
     });
     const result = await response.json();
     if (ticket !== epoch) return;
-    const url = URL.createObjectURL(new Blob([JSON.stringify(result.config, null, 2) + "\n"], {type:"application/json"}));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "vision-capture-config.json";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    downloadConfig(result.config, "vision-capture-config.json");
     $("capture-status").textContent = result.calibration_changed
       ? "Downloaded preview configuration with UDP disabled. Use the new file at startup and calibrate this mode before enabling output."
       : "Downloaded configuration. Use the new file at startup.";
@@ -248,11 +253,15 @@ $("devices").addEventListener("change", () => {
 });
 $("lock-color").addEventListener("click", async () => {
   lockingColor = true;
+  measuredLock = null;
+  $("download-color-lock").disabled = true;
   $("lock-color").disabled = true;
   $("lock-color-state").textContent = "Waiting for exposure and white balance to settle…";
   try {
     const response = await request("/api/v1/camera/lock-color", {method:"POST"});
     const result = await response.json();
+    measuredLock = result.controls;
+    $("download-color-lock").disabled = !measuredLock?.length;
     $("lock-color-state").textContent = `Locked at ${result.exposure_us} µs and ${result.temperature_kelvin} K.`;
   } catch (error) {
     $("lock-color-state").textContent = error.message;
@@ -260,6 +269,28 @@ $("lock-color").addEventListener("click", async () => {
     lockingColor = false;
     await read();
     $("lock-color").disabled = !canLockColor;
+  }
+});
+$("download-color-lock").addEventListener("click", async () => {
+  if (!measuredLock?.length) return;
+  const controls = measuredLock;
+  const button = $("download-color-lock");
+  button.disabled = true;
+  try {
+    const config = await (await request("/api/v1/config")).json();
+    const camera = config.active_camera_profile ? config.camera_profiles[config.active_camera_profile] : config.camera;
+    if (camera?.backend !== "v4l2") throw new Error("The startup configuration does not use a V4L2 camera.");
+    const fixed = new Set(controls.map(control => control.id));
+    camera.controls = [...controls, ...(camera.controls || []).filter(control => !fixed.has(control.id))];
+    const validated = await (await request("/api/v1/config/validate", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(config),
+    })).json();
+    downloadConfig(validated, "vision-camera-lock.json");
+    $("lock-color-state").textContent = "Downloaded a configuration that restores the measured lock on startup and reconnect.";
+  } catch (error) {
+    $("lock-color-state").textContent = error.message;
+  } finally {
+    button.disabled = !measuredLock?.length;
   }
 });
 $("refresh").addEventListener("click", refresh);

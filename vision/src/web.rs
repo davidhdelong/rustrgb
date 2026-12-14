@@ -1036,7 +1036,12 @@ async fn lock_camera_color(State(state): State<AppState>) -> Response {
     })
     .await
     {
-        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Ok(settings)) => Json(serde_json::json!({
+            "exposure_us": settings.exposure_us,
+            "temperature_kelvin": settings.temperature_kelvin,
+            "controls": settings.startup_controls(),
+        }))
+        .into_response(),
         Ok(Err(error)) => pattern_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()),
         Err(_) => pattern_error(
             StatusCode::SERVICE_UNAVAILABLE,

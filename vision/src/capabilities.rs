@@ -476,6 +476,18 @@ pub struct LockedColor {
     pub temperature_kelvin: i64,
 }
 
+impl LockedColor {
+    pub fn startup_controls(&self) -> [crate::config::CameraControl; 4] {
+        [
+            (EXPOSURE_MODE, MANUAL_EXPOSURE),
+            (AUTO_BALANCE, 0),
+            (EXPOSURE, self.exposure_us / 100),
+            (TEMPERATURE, self.temperature_kelvin),
+        ]
+        .map(|(id, value)| crate::config::CameraControl { id, value })
+    }
+}
+
 fn automatic_exposure_mode(dev: &Device) -> io::Result<i64> {
     let control = dev.control(EXPOSURE_MODE)?;
     let query: &QueryExtCtrl = control.as_ref();
