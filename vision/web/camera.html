@@ -48,9 +48,10 @@
     </section>
     <section>
       <h2>Exposure flicker test</h2>
-      <p>Show a steady mid-gray picture. Set exposure using the camera controls, label the setting, and measure. Repeat to compare exposure settings on the same picture.</p>
+      <p>Show a steady mid-gray picture and set a fixed exposure. Use the camera reading to label the trial, then measure. Repeat to compare exposure settings on the same picture.</p>
       <div class="controls">
         <label>Exposure in microseconds <input id="flicker-exposure" type="number" min="100" max="1000000" step="1" placeholder="Optional"></label>
+        <button id="flicker-read-exposure" disabled>Use current exposure</button>
         <button id="flicker-start">Measure for 3 seconds</button>
       </div>
       <p id="flicker-state" role="status"></p>

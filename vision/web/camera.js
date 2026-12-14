@@ -7,6 +7,7 @@ let lockingColor = false;
 let captureFormats = [];
 const captureForm = $("capture-config");
 const activePath = () => mode?.capture?.device;
+const isActive = device => activePath() === device.device || device.stable_paths.includes(activePath());
 
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -182,7 +183,7 @@ async function read() {
     const response = await request(`/api/v1/cameras/${index}/capabilities`);
     const info = await response.json();
     if (ticket !== epoch) return;
-    const selected = activePath() === device.device || device.stable_paths.includes(activePath());
+    const selected = isActive(device);
     canLockColor = selected && info.can_lock_color;
     $("lock-color").disabled = !canLockColor || lockingColor;
     $("mode").textContent = info.mode;
@@ -215,6 +216,7 @@ async function refresh() {
   ++epoch;
   captureForm.hidden = true;
   $("read").disabled = true;
+  $("flicker-read-exposure").disabled = true;
   $("lock-color").disabled = true;
   canLockColor = false;
   $("formats").replaceChildren();
@@ -227,7 +229,8 @@ async function refresh() {
       new Option(device.stable_paths[0] || device.device, String(i))));
     $("read").disabled = !devices.length;
     $("state").textContent = devices.length ? "" : "No V4L2 capture devices found.";
-    const active = devices.findIndex(device => activePath() === device.device || device.stable_paths.includes(activePath()));
+    const active = devices.findIndex(isActive);
+    $("flicker-read-exposure").disabled = active === -1;
     if (active !== -1) {
       $("devices").value = String(active);
       await read();
@@ -262,6 +265,25 @@ $("lock-color").addEventListener("click", async () => {
 $("refresh").addEventListener("click", refresh);
 $("read").addEventListener("click", read);
 refresh();
+
+$("flicker-read-exposure").addEventListener("click", async () => {
+  const button = $("flicker-read-exposure");
+  const device = devices.find(isActive);
+  const index = device?.device.match(/\/dev\/video(\d+)$/)?.[1];
+  if (!index) return;
+  button.disabled = true;
+  try {
+    const response = await request(`/api/v1/cameras/${index}/capabilities`);
+    const {exposure_us} = await response.json();
+    if (exposure_us == null) throw new Error("The configured camera did not report an exposure duration.");
+    $("flicker-exposure").value = exposure_us;
+    $("flicker-state").textContent = `Current exposure is ${exposure_us} µs.`;
+  } catch (error) {
+    $("flicker-state").textContent = error.message;
+  } finally {
+    button.disabled = !devices.some(isActive);
+  }
+});
 
 const flickerTrials = [];
 $("flicker-start").addEventListener("click", async () => {

@@ -91,6 +91,7 @@ pub struct CameraCapabilities {
     pub formats: Vec<FormatInfo>,
     pub controls: Vec<ControlInfo>,
     pub can_lock_color: bool,
+    pub exposure_us: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -258,6 +259,12 @@ pub fn capabilities(path: &Path) -> io::Result<CameraCapabilities> {
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let exposure_us = controls
+        .iter()
+        .find(|control| control.id == EXPOSURE)
+        .and_then(|control| control.value.as_deref()?.parse::<u64>().ok())
+        .filter(|duration| *duration > 0)
+        .and_then(|duration| duration.checked_mul(100));
     Ok(CameraCapabilities {
         mode,
         description,
@@ -267,6 +274,7 @@ pub fn capabilities(path: &Path) -> io::Result<CameraCapabilities> {
                 .into_iter()
                 .all(|id| dev.control(id).is_ok()),
         controls,
+        exposure_us,
     })
 }
 
