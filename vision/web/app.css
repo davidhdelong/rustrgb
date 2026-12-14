@@ -36,5 +36,5 @@ button{cursor:pointer}
 #zone{margin-top:1rem}
 #zone > label{display:inline-block;margin-right:1rem}
 .calibration-display{margin:0;background:#000;overflow:hidden}
-.calibration-display canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+.calibration-display canvas{position:fixed;top:0;left:0;width:100%;height:100%;display:block}
 #display-pair{position:relative;max-width:32rem;margin:2rem auto;padding:1rem;background:#152030}

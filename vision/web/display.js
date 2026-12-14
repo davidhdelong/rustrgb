@@ -8,7 +8,7 @@ let paintVersion = 0;
 let lastDimensions;
 
 function fullscreen() {
-  return document.fullscreenElement || document.webkitFullscreenElement;
+  return document.fullscreenElement || document.webkitFullscreenElement || document.webkitCurrentFullScreenElement;
 }
 
 function paint() {
@@ -32,7 +32,11 @@ function paint() {
   if (target && target.kind === "marker") {
     context.fillStyle = "#fff";
     context.beginPath();
-    context.ellipse(target.x * width, target.y * height, .028 * width, .028 * height, 0, 0, 2 * Math.PI);
+    context.save();
+    context.translate(target.x * width, target.y * height);
+    context.scale(.028 * width, .028 * height);
+    context.arc(0, 0, 1, 0, 2 * Math.PI);
+    context.restore();
     context.fill();
   }
   if (target && target.kind === "checkerboard") {
@@ -94,23 +98,50 @@ function disconnected(message) {
   paint();
 }
 
+function enterFullscreen(root, enter) {
+  if (fullscreen()) return Promise.resolve();
+  return new Promise(function (resolve, reject) {
+    const changeEvents = ["fullscreenchange", "webkitfullscreenchange"];
+    const errorEvents = ["fullscreenerror", "webkitfullscreenerror"];
+    const timer = setTimeout(fail, 2500);
+    function cleanup() {
+      clearTimeout(timer);
+      changeEvents.forEach(name => document.removeEventListener(name, check));
+      errorEvents.forEach(name => document.removeEventListener(name, fail));
+    }
+    function check() {
+      if (fullscreen()) {
+        cleanup();
+        resolve();
+      }
+    }
+    function fail() {
+      cleanup();
+      reject(new Error("Fullscreen did not start"));
+    }
+    changeEvents.forEach(name => document.addEventListener(name, check));
+    errorEvents.forEach(name => document.addEventListener(name, fail));
+    try {
+      // Older WebKit returns undefined and signals success only through an event.
+      Promise.resolve(enter.call(root)).then(check, fail);
+    } catch (_) {
+      fail();
+    }
+  });
+}
+
 form.addEventListener("submit", function (event) {
   event.preventDefault();
   const root = document.documentElement;
-  const enter = root.requestFullscreen || root.webkitRequestFullscreen;
-  if (!enter) {
-    status.textContent = "Fullscreen is unavailable. Use the downloadable calibration video.";
-    return;
-  }
-  let fullscreenRequest;
-  try {
-    fullscreenRequest = fullscreen() ? null : enter.call(root);
-  } catch (_) {
-    disconnected("Could not enter fullscreen.");
+  const enter = root.requestFullscreen || root.webkitRequestFullscreen || root.webkitRequestFullScreen;
+  if ((!enter && !fullscreen()) || typeof WebSocket === "undefined") {
+    status.textContent = "Fullscreen or WebSocket support is unavailable. Download the calibration video.";
     return;
   }
   const code = document.getElementById("display-code").value.trim().toLowerCase();
-  Promise.resolve(fullscreenRequest).then(function () {
+  const button = form.querySelector("button");
+  button.disabled = true;
+  enterFullscreen(root, enter).then(function () {
     if (socket) socket.close();
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const connection = new WebSocket(protocol + "//" + location.host + "/api/v1/calibration/display/socket");
@@ -133,10 +164,14 @@ form.addEventListener("submit", function (event) {
       }
     };
     connection.onclose = function () {
-      if (socket === connection) disconnected(failure);
+      if (socket === connection) {
+        button.disabled = false;
+        disconnected(failure);
+      }
     };
   }).catch(function () {
-    disconnected("Could not enter fullscreen.");
+    button.disabled = false;
+    disconnected("Could not enter fullscreen or connect to Vision.");
   });
 });
 
