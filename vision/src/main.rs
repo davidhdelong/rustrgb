@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     io,
     path::Path,
     sync::{
@@ -13,7 +12,6 @@ use std::{
 use rustrgb_vision::config::PixelFormat;
 use rustrgb_vision::{
     calibration::{Mesh, Point},
-    color::Color,
     config::{Camera, Config},
     diagnostics::ResourcesMonitor,
     marker::Session,
@@ -106,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         on_camera_loss: config.on_camera_loss,
         on_shutdown: config.on_shutdown,
         log_level: config.log_level,
-        color: config.color,
+        color: config.startup_color()?,
         timing: config.timing,
         adaptive_sampling: None,
         calibration: Some(marker_session.clone()),
@@ -352,33 +350,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "led_layout": configured_layout,
         "active_camera_profile": config.active_camera_profile,
         "active_led_layout": config.active_led_layout,
+        "active_color_profile": config.active_color_profile,
         "sampling_depths": depths,
         "sampling_density": density,
         "sampling_method": sampling_method,
     });
-    let mut color_profiles = BTreeMap::from([
-        ("SDR".to_string(), Color::default()),
-        (
-            "HDR optical".to_string(),
-            Color {
-                brightness: 0.8,
-                highlight_knee: 0.45,
-                highlight_compression: 2.5,
-                saturation: 0.95,
-                ..Color::default()
-            },
-        ),
-    ]);
-    for (name, color) in config.color_profiles {
-        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-            return Err("invalid color profile name".into());
-        }
-        color.validate()?;
-        color_profiles.insert(name, color);
-    }
-    if color_profiles.len() > 16 {
-        return Err("too many color profiles".into());
-    }
+    let color_profiles = config.available_color_profiles();
     let calibration_key = calibration_key();
     let state = AppState {
         snapshots: worker.snapshots(),

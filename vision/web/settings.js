@@ -66,6 +66,7 @@ $("edit-settings").addEventListener("submit", async event => {
     camera_profiles: presetName ? {...backup.camera_profiles, [presetName]:camera} : backup.camera_profiles,
     active_camera_profile: presetName,
     active_led_layout: layout,
+    active_color_profile: $("color-profile").value || null,
     calibration_profile: newCamera ? null : backup.calibration_profile,
     camera_timeout_ms: $("camera-timeout").valueAsNumber,
     reconnect_ms: $("reconnect").valueAsNumber,
@@ -112,10 +113,12 @@ $("edit-settings").addEventListener("submit", async event => {
   }
 });
 
-fetch("/api/v1/config").then(response => {
-  if (!response.ok) throw new Error("Could not load startup configuration.");
-  return response.json();
-}).then(config => {
+Promise.all([fetch("/api/v1/config"), fetch("/api/v1/color/profiles")]).then(async ([config, profiles]) => {
+  if (!config.ok || !profiles.ok) throw new Error("Could not load startup configuration or color profiles.");
+  return Promise.all([config.json(), profiles.json()]);
+}).then(([config, profiles]) => {
+  $("color-profile").append(...Object.keys(profiles).map(name => new Option(name, name)));
+  $("color-profile").value = config.active_color_profile ?? "";
   backup = config;
   const cameras = Object.keys(config.camera_profiles);
   const layouts = Object.keys(config.led_layouts);

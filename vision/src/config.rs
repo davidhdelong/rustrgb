@@ -52,6 +52,7 @@ pub struct Config {
     pub web_bind: IpAddr,
     pub color: Color,
     pub color_profiles: BTreeMap<String, Color>,
+    pub active_color_profile: Option<String>,
     pub timing: Timing,
     pub black_bars: BarSettings,
     pub calibration_profile: Option<PathBuf>,
@@ -163,6 +164,7 @@ impl Default for Config {
             web_bind: Ipv4Addr::UNSPECIFIED.into(),
             color: Color::default(),
             color_profiles: BTreeMap::new(),
+            active_color_profile: None,
             timing: Timing::default(),
             black_bars: BarSettings::default(),
             calibration_profile: None,
@@ -275,6 +277,33 @@ impl Config {
         }
     }
 
+    pub fn available_color_profiles(&self) -> BTreeMap<String, Color> {
+        builtin_color_profiles()
+            .into_iter()
+            .map(|(name, color)| (name.to_owned(), color))
+            .chain(
+                self.color_profiles
+                    .iter()
+                    .map(|(name, color)| (name.clone(), color.clone())),
+            )
+            .collect()
+    }
+
+    pub fn startup_color(&self) -> Result<Color, &'static str> {
+        let Some(name) = &self.active_color_profile else {
+            return Ok(self.color.clone());
+        };
+        self.color_profiles
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                builtin_color_profiles()
+                    .into_iter()
+                    .find_map(|(preset, color)| (preset == name).then_some(color))
+            })
+            .ok_or("unknown color profile")
+    }
+
     pub fn startup_sampling(&self) -> ([f32; 2], [usize; 2], Method) {
         if let Some(NamedLayout::WithSampling(layout)) = self
             .active_led_layout
@@ -383,6 +412,7 @@ impl Config {
             validate_name(name)?;
             color.validate()?;
         }
+        self.startup_color()?.validate()?;
         Ok(())
     }
 }
@@ -439,6 +469,22 @@ impl Camera {
         }
         Ok(())
     }
+}
+
+fn builtin_color_profiles() -> [(&'static str, Color); 2] {
+    [
+        ("SDR", Color::default()),
+        (
+            "HDR optical",
+            Color {
+                brightness: 0.8,
+                highlight_knee: 0.45,
+                highlight_compression: 2.5,
+                saturation: 0.95,
+                ..Color::default()
+            },
+        ),
+    ]
 }
 
 fn validate_name(name: &str) -> Result<(), &'static str> {
@@ -515,6 +561,7 @@ mod named_tests {
             "Desk strip": perimeter([4, 2, 4, 2], 0, true).unwrap()
         });
         input["active_camera_profile"] = "Desk".into();
+        input["active_color_profile"] = "HDR optical".into();
         input["active_led_layout"] = "Desk strip".into();
         let config = Config::from_json(&serde_json::to_vec(&input).unwrap()).unwrap();
         assert!(matches!(
@@ -526,6 +573,7 @@ mod named_tests {
             }
         ));
         assert_eq!(config.startup_layout().unwrap().len(), 12);
+        assert_eq!(config.startup_color().unwrap().highlight_knee, 0.45);
         assert!(matches!(
             config.camera,
             Camera::Synthetic {
