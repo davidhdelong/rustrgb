@@ -1,6 +1,6 @@
 # RustRGB Vision development report
 
-The release build and Rust test results below were recorded at revision `1ba05a8`. Vision has been built and exercised locally with simulated capture and loopback output. Hardware commissioning remains pending.
+The release build, Rust tests, and simulated display check below were run against the committed Vision and firmware source at revision `a697ae3`. Vision has been built and exercised locally with simulated capture and loopback output. Hardware commissioning remains pending.
 
 ## Source and deliverables
 
@@ -19,7 +19,7 @@ The capture worker reads a single source, maps LED zones through a piecewise-aff
 
 - The locked release build succeeded. The local executable is `target/release/rustrgb-vision` beneath this directory.
 - All 56 Rust tests passed, covering configuration, geometry, camera fixtures and recovery, color, bars, network framing and the web API.
-- The simulated display client previously verified pairing, viewport rejection, heartbeat expiry and server-driven grid, Gray-code and color scans. The latest Rust test run was separate from that display check.
+- The simulated display client passed against the release binary. It verified pairing, viewport rejection, heartbeat expiry and server-driven grid, Gray-code and color scans.
 - A three-second 1920 × 1200 synthetic run produced 181 RGB1 packets for 181 processed frames at approximately 60 packets per second. Packets went to a loopback mock receiver.
 - At revision `8fefac1`, a local injected replay read stall caused the debug binary to exit with status 1 after 10.06 seconds. The test ran with UDP disabled and no service manager.
 
