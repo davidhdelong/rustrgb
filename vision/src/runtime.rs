@@ -220,6 +220,8 @@ pub struct Snapshot {
     #[serde(skip)]
     last_frame: Option<Instant>,
     #[serde(skip)]
+    stale_after: Option<Duration>,
+    #[serde(skip)]
     pub sampling_map: Option<Arc<SamplingMap>>,
 }
 
@@ -327,7 +329,7 @@ impl Snapshots {
         if snapshot.live
             && snapshot
                 .last_frame
-                .is_some_and(|time| time.elapsed() > self.1)
+                .is_some_and(|time| time.elapsed() > snapshot.stale_after.unwrap_or(self.1))
         {
             let mut stale = (*snapshot).clone();
             stale.live = false;
@@ -530,6 +532,20 @@ impl Worker {
                     match open() {
                         Ok(mut source) => {
                             stats.negotiated_interval = source.negotiated_interval();
+                            // Allow a full frame period when a driver falls back to a lower rate.
+                            let camera_timeout = stats
+                                .negotiated_interval
+                                .filter(|interval| !interval.contains(&0))
+                                .map_or(options.camera_timeout, |[numerator, denominator]| {
+                                    let period = Duration::from_secs_f64(
+                                        f64::from(numerator) / f64::from(denominator),
+                                    );
+                                    options.camera_timeout.max(
+                                        (period + Duration::from_millis(50))
+                                            .min(Duration::from_secs(5)),
+                                    )
+                                });
+                            stats.stale_after = Some(camera_timeout + frame_deadline);
                             if opened_before {
                                 stats.reconnects += 1;
                             }
@@ -560,7 +576,7 @@ impl Worker {
                                 let capture_started = Instant::now();
                                 *pulse.lock().unwrap() = capture_started;
                                 let (skipped, captured_at) = match source.read_timed(
-                                    options.camera_timeout,
+                                    camera_timeout,
                                     &mut pixels,
                                     capture_started,
                                 ) {
@@ -587,7 +603,7 @@ impl Worker {
                                 if stop.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if start.duration_since(capture_started) > options.camera_timeout {
+                                if start.duration_since(capture_started) > camera_timeout {
                                     let message = "camera returned a frame after its deadline";
                                     events.record(Level::Warn, "camera", message);
                                     stats.last_error = Some(message.into());

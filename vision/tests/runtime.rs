@@ -28,7 +28,7 @@ impl Source for Camera {
         Some(if self.generation == 0 {
             [1, 60]
         } else {
-            [1, 30]
+            [1, 8]
         })
     }
 
@@ -47,7 +47,11 @@ impl Source for Camera {
             }
             thread::sleep(timeout + Duration::from_millis(30));
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(if self.generation == 0 {
+            5
+        } else {
+            125
+        }));
         let color = if self.generation == 0 {
             [1., 0., 0.]
         } else {
