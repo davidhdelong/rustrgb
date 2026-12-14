@@ -27,11 +27,29 @@ use crate::{
 
 pub trait Source {
     fn read(&mut self, timeout: Duration, pixels: &mut Vec<Rgb>) -> io::Result<u32>;
+
+    fn read_timed(
+        &mut self,
+        timeout: Duration,
+        pixels: &mut Vec<Rgb>,
+        started: Instant,
+    ) -> io::Result<(u32, Instant)> {
+        self.read(timeout, pixels).map(|skipped| (skipped, started))
+    }
 }
 
 impl Source for Box<dyn Source> {
     fn read(&mut self, timeout: Duration, pixels: &mut Vec<Rgb>) -> io::Result<u32> {
         (**self).read(timeout, pixels)
+    }
+
+    fn read_timed(
+        &mut self,
+        timeout: Duration,
+        pixels: &mut Vec<Rgb>,
+        started: Instant,
+    ) -> io::Result<(u32, Instant)> {
+        (**self).read_timed(timeout, pixels, started)
     }
 }
 
@@ -144,6 +162,20 @@ impl Source for crate::camera::Camera {
     fn read(&mut self, timeout: Duration, pixels: &mut Vec<Rgb>) -> io::Result<u32> {
         self.next(timeout, pixels)
             .map(|frame| frame.skipped_since_last)
+    }
+
+    fn read_timed(
+        &mut self,
+        timeout: Duration,
+        pixels: &mut Vec<Rgb>,
+        started: Instant,
+    ) -> io::Result<(u32, Instant)> {
+        self.next(timeout, pixels).map(|frame| {
+            (
+                frame.skipped_since_last,
+                frame.captured_at.unwrap_or(started),
+            )
+        })
     }
 }
 
@@ -508,8 +540,11 @@ impl Worker {
                                 }
                                 let capture_started = Instant::now();
                                 *pulse.lock().unwrap() = capture_started;
-                                let skipped = match source.read(options.camera_timeout, &mut pixels)
-                                {
+                                let (skipped, captured_at) = match source.read_timed(
+                                    options.camera_timeout,
+                                    &mut pixels,
+                                    capture_started,
+                                ) {
                                     Ok(skipped) => skipped,
                                     Err(error) => {
                                         events.record(
@@ -537,7 +572,7 @@ impl Worker {
                                 }
                                 stats.last_error = None;
                                 if let Some(session) = &options.calibration {
-                                    session.offer(capture_started, map.image_size(), &pixels);
+                                    session.offer(captured_at, map.image_size(), &pixels);
                                     let active = session.command(start).is_some();
                                     if active
                                         && !calibration_active
@@ -589,7 +624,7 @@ impl Worker {
                                 }
                                 if !calibration_active {
                                     measure_flicker.capture(
-                                        capture_started,
+                                        captured_at,
                                         &linear,
                                         map.image_size(),
                                         &pixels,

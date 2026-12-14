@@ -10,6 +10,7 @@ use linux_video::{Device, Stream, types::*};
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     poll::{PollFd, PollFlags, poll},
+    time::{ClockId, clock_gettime},
 };
 
 use crate::decode::{Decoder, Matrix, Range, Transfer};
@@ -53,6 +54,7 @@ pub struct FrameStamp {
     pub sequence: u32,
     pub received_at: Instant,
     pub driver_monotonic: Option<Duration>,
+    pub captured_at: Option<Instant>,
     pub skipped_since_last: u32,
 }
 
@@ -214,6 +216,7 @@ impl Camera {
         let sequence = buffer.sequence();
         let driver_monotonic =
             (buffer.flags().timestamp() == Timestamp::Monotonic).then(|| buffer.timestamp());
+        let captured_at = driver_monotonic.and_then(capture_instant);
         match self.mode.encoding {
             Encoding::Mjpeg => self.decoder.mjpeg(buffer.as_ref(), output)?,
             Encoding::Yuyv => self.decoder.yuyv(
@@ -231,9 +234,23 @@ impl Camera {
             sequence,
             received_at,
             driver_monotonic,
+            captured_at,
             skipped_since_last,
         })
     }
+}
+
+fn capture_instant(driver: Duration) -> Option<Instant> {
+    if driver.is_zero() {
+        return None;
+    }
+    let now = clock_gettime(ClockId::CLOCK_MONOTONIC).ok()?;
+    let sampled_at = Instant::now();
+    let monotonic = Duration::new(
+        now.tv_sec().try_into().ok()?,
+        now.tv_nsec().try_into().ok()?,
+    );
+    sampled_at.checked_sub(monotonic.checked_sub(driver)?)
 }
 
 fn metadata(format: &PixFormat) -> io::Result<(Matrix, Range, Transfer)> {

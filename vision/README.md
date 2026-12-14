@@ -64,7 +64,7 @@ Set `on_camera_loss.mode` to `release`, `hold` or `fade`. Hold and fade also tak
 
 Vision discards frames returned after the camera deadline and reopens capture. If the lighting worker makes no progress for ten seconds, Vision exits with an error so a supervisor can restart it. During a hard stall, the controller's receive timeout releases lighting.
 
-The dashboard reads the latest completed snapshot through server-sent events. Preview generation is rate-limited and UI clients do not own camera or UDP buffers. Calibration uses a display acknowledgment, a timed settling period and one or more full-resolution frames. The marker detector compares the averaged image against a black baseline. Optical calibration estimates screen and camera response and requires hardware validation. It does not replace colorimeter measurements or recover video metadata from the light emitted by the TV.
+The dashboard reads the latest completed snapshot through server-sent events. Preview generation is rate-limited and UI clients do not own camera or UDP buffers. Calibration uses a display acknowledgment, a timed settling period and one or more full-resolution frames. The marker detector compares the averaged image against a black baseline. When a V4L2 driver reports monotonic capture timestamps, Vision uses them for settling and flicker measurements. Other sources use the start of the read as a conservative time estimate. Optical calibration estimates screen and camera response and requires hardware validation. It does not replace colorimeter measurements or recover video metadata from the light emitted by the TV.
 
 ## Back up and validate configuration
 
