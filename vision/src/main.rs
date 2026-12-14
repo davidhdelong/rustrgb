@@ -80,11 +80,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     });
-    let configured = config
+    let strict_profile = check || config.output_enabled;
+    let configured = match config
         .calibration_profile
         .as_deref()
         .map(Profile::read)
-        .transpose()?;
+        .transpose()
+    {
+        Ok(profile) => profile,
+        Err(error) if !strict_profile => {
+            eprintln!("Could not load the configured calibration profile: {error}");
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
     let marker_session = Session::default();
     let mut options = Options {
         output_period: Duration::from_secs_f64(1.0 / f64::from(config.output_fps)),
@@ -124,7 +133,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 size,
                 encoding: "linear_rgb".into(),
             };
-            let profile = choose_profile(&capture, saved.as_ref(), configured.as_ref());
+            let profile = choose_profile(
+                &capture,
+                saved.as_ref(),
+                configured.as_ref(),
+                strict_profile,
+            )?;
             let mesh = match profile {
                 Some(profile) => compatible_mesh(profile, &capture)?,
                 None => camera.calibration(33, 21)?,
@@ -157,7 +171,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 size,
                 encoding: "mjpeg".into(),
             };
-            let profile = choose_profile(&capture, saved.as_ref(), configured.as_ref());
+            let profile = choose_profile(
+                &capture,
+                saved.as_ref(),
+                configured.as_ref(),
+                strict_profile,
+            )?;
             let mesh = match profile {
                 Some(profile) => compatible_mesh(profile, &capture)?,
                 None => preview_mesh(size)?,
@@ -198,7 +217,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 .into(),
             };
-            let profile = choose_profile(&capture, saved.as_ref(), configured.as_ref());
+            let profile = choose_profile(
+                &capture,
+                saved.as_ref(),
+                configured.as_ref(),
+                strict_profile,
+            )?;
             let (mesh, calibrated) = match (profile, grid, observations) {
                 (Some(profile), _, _) => (compatible_mesh(profile, &capture)?, true),
                 (None, Some(grid), Some(observations)) => (
@@ -445,16 +469,28 @@ fn choose_profile<'a>(
     capture: &CaptureIdentity,
     saved: Option<&'a Profile>,
     configured: Option<&'a Profile>,
-) -> Option<&'a Profile> {
+    strict: bool,
+) -> Result<Option<&'a Profile>, &'static str> {
+    let configured = match configured {
+        Some(profile) => match compatible_mesh(profile, capture) {
+            Ok(_) => Some(profile),
+            Err(error) if !strict => {
+                eprintln!("Skipping configured calibration profile: {error}");
+                None
+            }
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
     if let Some(saved) = saved {
         if &saved.capture == capture && saved.mesh().is_ok() {
-            return Some(saved);
+            return Ok(Some(saved));
         }
         eprintln!(
             "Saved calibration does not match the configured camera mode or has invalid geometry."
         );
     }
-    configured
+    Ok(configured)
 }
 
 fn preview_mesh(size: [u32; 2]) -> Result<Mesh, &'static str> {
