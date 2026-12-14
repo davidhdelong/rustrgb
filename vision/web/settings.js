@@ -83,6 +83,16 @@ $("edit-settings").addEventListener("submit", async event => {
       screen_off_ms: $("screen-off-ms").valueAsNumber,
       suppress_flashes: $("suppress-flashes").checked,
     },
+    black_bars: {
+      ...backup.black_bars,
+      enabled: $("bars-enabled").checked,
+      dark_luminance: $("bar-dark").valueAsNumber,
+      min_picture_luminance: $("picture-min").valueAsNumber,
+      bright_fraction_in_bar: $("bar-bright-fraction").valueAsNumber,
+      acquire_ms: $("bars-acquire").valueAsNumber,
+      release_ms: $("bars-release").valueAsNumber,
+      max_crop: $("bars-max-crop").valueAsNumber,
+    },
     web_bind: $("web-bind").value.trim(),
     web_port: $("web-port").valueAsNumber,
     log_level: $("log-level").value,
@@ -128,6 +138,13 @@ fetch("/api/v1/config").then(response => {
   $("dark-multiplier").value = config.timing.dark_multiplier;
   $("screen-off-ms").value = config.timing.screen_off_ms;
   $("suppress-flashes").checked = config.timing.suppress_flashes;
+  $("bars-enabled").checked = config.black_bars.enabled;
+  $("bar-dark").value = config.black_bars.dark_luminance;
+  $("picture-min").value = config.black_bars.min_picture_luminance;
+  $("bar-bright-fraction").value = config.black_bars.bright_fraction_in_bar;
+  $("bars-acquire").value = config.black_bars.acquire_ms;
+  $("bars-release").value = config.black_bars.release_ms;
+  $("bars-max-crop").value = config.black_bars.max_crop;
   $("web-bind").value = config.web_bind;
   $("web-port").value = config.web_port;
   $("log-level").value = config.log_level;

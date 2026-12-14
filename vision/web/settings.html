@@ -51,6 +51,18 @@
               </div>
             </fieldset>
             <fieldset>
+              <legend>Black-bar detection</legend>
+              <div class="color-fields">
+                <label><input id="bars-enabled" type="checkbox"> Detect black bars</label>
+                <label>Bar luminance threshold <input id="bar-dark" type="number" min=".001" max=".1" step="any" required></label>
+                <label>Minimum picture luminance <input id="picture-min" type="number" min=".001" max=".5" step="any" required></label>
+                <label>Allowed bright fraction in a bar <input id="bar-bright-fraction" type="number" min="0" max=".3" step="any" required></label>
+                <label>Acquire delay (ms) <input id="bars-acquire" type="number" min="50" max="30000" required></label>
+                <label>Release delay (ms) <input id="bars-release" type="number" min="50" max="30000" required></label>
+                <label>Maximum crop fraction per edge <input id="bars-max-crop" type="number" min=".05" max=".35" step="any" required></label>
+              </div>
+            </fieldset>
+            <fieldset>
               <legend>Web and diagnostics</legend>
               <div class="color-fields">
                 <label>Listen IP <input id="web-bind" maxlength="45" required></label>
