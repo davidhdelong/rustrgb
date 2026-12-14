@@ -215,7 +215,7 @@ $("activate").addEventListener("click", async () => {
 resetGrid();
 request("/api/v1/mode").then(res => res.json()).then(mode => {
   capture = mode.capture;
-  $("mode").textContent = `${mode.backend} · ${capture.size.join(" × ")} · ${capture.encoding}`;
+  $("mode").textContent = [`${mode.backend} · ${capture.size.join(" × ")} · ${capture.encoding}`, ...(mode.calibration_warnings || [])].join(" · ");
   if (mode.profile_storage) {
     $("storage").hidden = false;
     return refreshProfiles();

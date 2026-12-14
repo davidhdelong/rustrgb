@@ -8,6 +8,7 @@ function metrics(data) {
   return [
     ["Camera", status.live ? "Live" : "Offline"],
     ["Backend", mode.backend],
+    ...(mode.calibration_warnings || []).map(warning => ["Calibration startup warning", warning]),
     ["Requested camera rate", `${mode.requested_fps} FPS`],
     ["Negotiated camera rate", negotiatedRate],
     ["Frames acquired", status.captured],

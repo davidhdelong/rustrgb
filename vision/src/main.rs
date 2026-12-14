@@ -73,10 +73,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut layout = config.startup_layout()?;
     let camera = config.startup_camera()?.clone();
     let store = config.profile_directory.clone().map(Store::new);
+    let mut profile_warnings = Vec::new();
     let saved = store.as_ref().and_then(|store| match store.active() {
         Ok(profile) => profile,
         Err(error) => {
             eprintln!("Could not load the saved calibration selection: {error}");
+            profile_warnings.push("Could not load the saved calibration selection.".to_owned());
             None
         }
     });
@@ -90,6 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(profile) => profile,
         Err(error) if !strict_profile => {
             eprintln!("Could not load the configured calibration profile: {error}");
+            profile_warnings.push("Could not load the configured calibration profile.".to_owned());
             None
         }
         Err(error) => return Err(error.into()),
@@ -138,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 saved.as_ref(),
                 configured.as_ref(),
                 strict_profile,
+                &mut profile_warnings,
             )?;
             let mesh = match profile {
                 Some(profile) => compatible_mesh(profile, &capture)?,
@@ -176,6 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 saved.as_ref(),
                 configured.as_ref(),
                 strict_profile,
+                &mut profile_warnings,
             )?;
             let mesh = match profile {
                 Some(profile) => compatible_mesh(profile, &capture)?,
@@ -222,6 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 saved.as_ref(),
                 configured.as_ref(),
                 strict_profile,
+                &mut profile_warnings,
             )?;
             let (mesh, calibrated) = match (profile, grid, observations) {
                 (Some(profile), _, _) => (compatible_mesh(profile, &capture)?, true),
@@ -323,6 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "capture": capture,
         "calibrated": calibrated,
         "profile_name": profile_name,
+        "calibration_warnings": profile_warnings,
         "profile_storage": store.is_some(),
         "width": size[0],
         "height": size[1],
@@ -470,12 +477,15 @@ fn choose_profile<'a>(
     saved: Option<&'a Profile>,
     configured: Option<&'a Profile>,
     strict: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<&'a Profile>, &'static str> {
     let configured = match configured {
         Some(profile) => match compatible_mesh(profile, capture) {
             Ok(_) => Some(profile),
             Err(error) if !strict => {
-                eprintln!("Skipping configured calibration profile: {error}");
+                let warning = format!("Skipping configured calibration profile: {error}.");
+                eprintln!("{warning}");
+                warnings.push(warning);
                 None
             }
             Err(error) => return Err(error),
@@ -486,9 +496,10 @@ fn choose_profile<'a>(
         if &saved.capture == capture && saved.mesh().is_ok() {
             return Ok(Some(saved));
         }
-        eprintln!(
-            "Saved calibration does not match the configured camera mode or has invalid geometry."
-        );
+        let warning =
+            "Saved calibration does not match the configured camera mode or has invalid geometry.";
+        eprintln!("{warning}");
+        warnings.push(warning.to_owned());
     }
     Ok(configured)
 }

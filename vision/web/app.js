@@ -41,7 +41,8 @@ function draw(leds) {
 function showMode(profile) {
   if (!mode) return;
   const calibration = profile ? ` · ${profile}` : (mode.calibrated ? "" : " · Calibration required");
-  $("mode").textContent = `${mode.backend} · ${mode.width} × ${mode.height} · ${mode.requested_fps} FPS requested${calibration}`;
+  const warnings = mode.calibration_warnings?.length ? " · Calibration startup warning in Diagnostics" : "";
+  $("mode").textContent = `${mode.backend} · ${mode.width} × ${mode.height} · ${mode.requested_fps} FPS requested${calibration}${warnings}`;
 }
 
 fetch("/api/v1/mode").then(res => {
